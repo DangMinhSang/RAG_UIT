@@ -7,7 +7,7 @@ pypdf>=4.2
 python-docx>=1.1
 beautifulsoup4>=4.12
 requests>=2.32
-sentence-transformers>=3.0
+sentence-transformers>=5.7
 
 # Vector DB
 chromadb>=0.5

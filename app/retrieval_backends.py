@@ -44,7 +44,7 @@ def _chunks(
         metadata = dict(metadata or {})
         status = metadata.get("status")
         published_date = metadata.get("published_date")
-        result.append(Chunk(chunk_id, text, status if isinstance(status, str) and status else "unknown",
+        result.append(Chunk(chunk_id, text, status if isinstance(status, str) and status else "active",
                             published_date if isinstance(published_date, str) else None, metadata))
     return result
 

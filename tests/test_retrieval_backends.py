@@ -69,6 +69,14 @@ class RetrievalBackendTests(unittest.TestCase):
         collection.get.assert_not_called()
         collection.query.assert_not_called()
 
+    def test_missing_status_metadata_falls_back_to_active(self):
+        self.assertEqual(retrieval_backends._chunks(["a"], ["A"], [None]),
+                         [Chunk("a", "A", "active")])
+        self.assertEqual(retrieval_backends._chunks(["a"], ["A"], [{"status": ""}]),
+                         [Chunk("a", "A", "active", metadata={"status": ""})])
+        self.assertEqual(retrieval_backends._chunks(["a"], ["A"], [{"status": "archived"}]),
+                         [Chunk("a", "A", "archived", metadata={"status": "archived"})])
+
     def test_snapshot_requires_document_text(self):
         collection = Mock()
         collection.count.return_value = 1

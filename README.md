@@ -1,48 +1,125 @@
 # RAG_UIT
 
-RAG_UIT is a retrieval-augmented question answering project built on public information from the University of Information Technology (UIT). It is intended for regulations, procedures, forms, announcements, and other official documents published on UIT websites.
+RAG_UIT is a retrieval-augmented question answering project built on public information from the University of Information Technology (UIT). It covers regulations, procedures, forms, announcements, forum answers, and other reference material published by UIT and its community.
 
-Retrieval is the implemented part of the project. Index construction, document chunking, the API, the UI, and answer generation are still empty placeholders. This repository does not include crawled data or a prepared Chroma index.
+The implemented parts are offline chunking, index preparation, hybrid retrieval, authority-aware citation prompting, grounded answer validation, and retrieval evaluation. The FastAPI service and Streamlit UI are still placeholders. Crawled data and prepared Chroma indexes are not committed to this repository.
 
-## What is implemented
+## Project layout
 
-- `app/retriever.py` coordinates hybrid search, candidate fusion, recency adjustment, and reranking.
-- `app/query_normalization.py` normalizes queries and tokenizes documents.
-- `app/uit_synonyms.json` stores the query-side acronym expansions.
-- `app/retrieval_backends.py` provides the Chroma, BM25, and BGE reranker adapters.
-- `shared/schema.py` defines the `Chunk` record and `IndexNotReadyError`.
+- `shared/schema.py` defines `Chunk`, authority levels, source statuses, and source/forum-author classification.
+- `shared/config.py` defines typed LLM configuration loaded from environment variables.
+- `data_pipeline/chunking.py` loads JSONL records and splits them into deterministic chunks.
+- `data_pipeline/build_index.py` validates chunks and builds a Chroma collection from caller-supplied embeddings.
+- `data/mock_chunks.jsonl` contains six small synthetic records for offline examples and tests.
+- `app/query_normalization.py` normalizes queries and expands UIT acronyms.
+- `app/retrieval_backends.py` provides Chroma dense search, BM25 sparse search, and the BGE reranker adapter.
+- `app/retriever.py` combines dense and sparse search, fuses candidates, applies lifecycle and year filters, and reranks.
+- `app/multi_year.py` detects years and comparison questions and builds per-year sub-queries.
+- `app/prompting.py` defines the Vietnamese system prompt and renders the `<context>` blocks.
+- `app/generator.py` builds prompts, validates citations, and normalizes model output.
+- `app/eval.py` computes `Hit@K`, `MRR@K`, and `Abstention Rate`.
+- `app/api.py` and `app/ui.py` are empty placeholders.
 
-The placeholder modules are `data_pipeline/build_index.py`, `data_pipeline/chunking.py`, `app/api.py`, `app/generator.py`, and `app/ui.py`.
+## Source authority and lifecycle
 
-## How retrieval works
+Every source is classified into one of five authority levels:
 
-1. The query is lowercased, converted to NFC, and normalized to single spaces. Whole-token acronyms listed in `uit_synonyms.json` are replaced with their full Vietnamese forms. Expansion applies only to the query, not to stored documents. Vietnamese diacritics and query punctuation are preserved.
-2. Two searches run in parallel against the same index snapshot: Chroma returns up to 20 dense candidates, and BM25 returns up to 20 lexical candidates.
-3. The two ranked lists are merged by `chunk_id` using Reciprocal Rank Fusion with `k = 60`. A chunk contributes at most once per branch, and a chunk missing from a branch receives no score from that branch.
-4. Chunks with status `superseded` are excluded before reranking. If the query contains a time cue such as "mới nhất", "hiện tại", "năm nay", "học kỳ này", or a standalone year from 1900 through 2099, valid publication dates receive a small recency bonus. This bonus only affects selection of the 20 reranking candidates; the final order comes from the reranker. A publication date is not treated as an effective date.
-5. The 20 candidates are scored in one batch by the local `BAAI/bge-reranker-v2-m3` model. The result contains at most 5 chunks whose raw logit is finite and strictly greater than `min_score`, ordered by descending `rerank_score`.
+| Level | Meaning |
+| --- | --- |
+| `high` | Official UIT documents and regulations on `*.uit.edu.vn` (PDF, DAA, CTSV, student portals) |
+| `medium_high` | Teacher or staff posts and comments on `forum.uit.edu.vn` |
+| `medium` | Official UIT, faculty, or office Facebook announcements |
+| `low` | Secondary websites, blogs, and reference guides |
+| `community` | Student or unknown-role accounts on `forum.uit.edu.vn` |
 
-`min_score` defaults to `0.0`. It is an uncalibrated starting threshold, not a tuned cutoff for UIT queries. An empty query or a query with no qualifying chunks returns `[]`; a missing or unusable index raises `IndexNotReadyError`.
+Forum authors are classified from their display name:
+
+- A 7–10 digit numeric name is treated as a student ID: role `sinh_vien`, authority `community`, and display name masked as `Sinh viên ({first 4 digits}****)`.
+- A name containing letters is treated as a teacher or staff member: role `giang_vien_can_bo`, authority `medium_high`.
+- The username `system` (case-insensitive) is untrusted and mapped to role `chua_ro`, authority `community`.
+- Anything else falls back to role `chua_ro`, authority `community`, and display name `Thành viên` when empty.
+
+A declared authority value cannot override a lower authority determined from a forum author or host. URL checks reject malformed URLs, userinfo, and non-HTTP schemes.
+
+Chunk status is one of `active`, `archived`, or `superseded`. Legacy `current` maps to `active`. Normal questions retrieve only `active` chunks; year-specific and comparison questions also retrieve `archived` chunks. `superseded` chunks are never retrieved. `effective_year` is read only from metadata in the range 1900–2099 and is never inferred from `published_date`.
+
+## Data pipeline
+
+`data_pipeline/chunking.py` accepts flat or nested JSONL records, validates required fields, and produces deterministic chunks with stable IDs. Splitting uses a default size of 800 characters, overlap of 100, and minimum chunk length of 40.
+
+`data_pipeline/build_index.py` validates chunk metadata and prepares records for Chroma. It validates embedding batch sizes, finite values, and vector dimensions. Embeddings are passed in by the caller; the module does not load an embedding model or access the network.
+
+The mock dataset contains:
+
+- an archived 2013 UIT PDF regulation (`high`, `effective_year: 2013`);
+- an active 2026 UIT PDF regulation (`high`, `effective_year: 2026`);
+- a Facebook announcement (`medium`);
+- a forum teacher answer (`medium_high`);
+- a forum student answer with an MSSV (`community`);
+- a reference blog post (`low`).
+
+## Retrieval
+
+1. The query is lowercased, converted to NFC, and normalized to single spaces. Whole-token acronyms listed in `app/uit_synonyms.json` are expanded in the query only. Vietnamese diacritics and punctuation are preserved.
+2. `plan_retrieval` detects standalone years and comparison cues. Normal questions search `active` chunks. Year or comparison questions search both `active` and `archived` chunks and are split into one sub-query per detected year.
+3. Dense and sparse searches run in parallel, each returning up to 20 candidates. Results are merged by `chunk_id` with Reciprocal Rank Fusion (`k = 60`).
+4. `superseded` chunks are excluded, and status/year filters are applied before reranking. When the query contains a time cue such as `mới nhất`, `hiện tại`, `năm nay`, `học kỳ này`, or a year, valid publication dates receive a small recency bonus. The bonus only affects which 20 candidates are reranked.
+5. One reranker batch scores the candidates with `BAAI/bge-reranker-v2-m3`. The retriever returns at most 5 chunks whose raw logit is finite and strictly greater than `min_score`, ordered by descending `rerank_score`.
+6. `retrieve_by_year` returns `YearRetrieval` entries with up to 3 hits per detected year, matching `effective_year` exactly.
+
+`min_score` defaults to `0.0` and is an uncalibrated starting threshold. An empty query returns `[]`. A missing or unusable index raises `IndexNotReadyError`. The reranker loads a local model only and does not download weights.
 
 ## Preparing an index
 
-The retriever only reads a finished Chroma collection. Document extraction, embedding, and index creation must happen before constructing a `Retriever`. By default it opens the collection `uit_chunks` under `data/chroma`.
+The retriever only reads a finished Chroma collection. By default it opens collection `uit_chunks` under `data/chroma`. Each record must have a unique stable ID and non-empty document text. `Retriever.from_chroma` expects a caller-supplied `embed_query` callable that matches the embedding model used for indexing. BM25 is built from the collection snapshot at initialization, so replace the collection offline and construct a new retriever afterward.
 
-Each record must have a unique stable ID and a non-empty `document` field. Metadata is optional. When present, `status` should be a string, and `published_date` must use `YYYY-MM-DD` to receive a recency bonus. Other metadata such as `source_url` is preserved on `hit.chunk.metadata`.
+## Generation and citations
 
-`Retriever.from_chroma` expects a caller-supplied `embed_query` callable that produces a vector using the same embedding model and query preprocessing used to build the index. The retriever does not embed documents or manage the index itself. BM25 is built from the snapshot at initialization, so a collection should be replaced offline or atomically and a new `Retriever` created afterward rather than changing it in place while it is serving requests.
+`app/prompting.py` builds a strict Vietnamese system prompt. The model must use only `<context>`, avoid outside knowledge, return a fixed Vietnamese no-data sentence when evidence is missing, follow the authority priority, handle conflicts by `published_date`, and follow forum attribution rules:
 
-The reranker loads a local model only; it does not download weights. If the default model is not in the local cache, pass a local path through `reranker_model`.
+- teacher or staff answers are presented as official guidance and include `display_author`, `author_role`, and the post date;
+- student or unknown-role comments are presented cautiously as personal opinions and never as school regulations;
+- teacher answers take precedence over student comments when both are present.
+
+Year comparison questions use the Markdown table `| Tiêu chí | Năm X | Năm Y |`. A side without data must contain `Chưa có dữ liệu trong hệ thống`, without inference.
+
+The context format is:
+
+```text
+<context>
+[1] Tiêu đề: {title}
+    Nguồn: {source_name} (source_type: {source_type} | authority_level: {authority_level} | effective_year: {effective_year} | published_date: {published_date})
+    Người bình luận: {display_author} (vai trò: {author_role})
+    Nội dung: {text}
+</context>
+
+Câu hỏi của sinh viên: {user_query}
+```
+
+The commenter line is included only for forum sources. All metadata and text are XML-escaped. Year questions render separate `<context>` blocks, each with a `Năm: {year}` header and up to 3 sources.
+
+`generate(question, hits, llm=...)` renders the prompt, calls the LLM, and validates the JSON object `{"answer", "citations", "has_answer"}`. Citation metadata always comes from the source chunk, never from the model. Only indices present in the prompt are accepted. Unknown `[n]` markers are removed; an answer with only unknown markers becomes a no-answer result. `has_answer` must be a boolean, the answer must be non-empty, and at least one valid citation or marker is required. Malformed JSON and missing or blank sources return the fixed no-answer text without calling the model.
+
+The `llm` argument is any callable `(prompt: str) -> str`. Without it, `default_llm()` reads `LLM_BASE_URL`, `LLM_MODEL` (default `Qwen/Qwen2.5-7B-Instruct`), optional `LLM_API_KEY`, `LLM_TEMPERATURE` (default `0.0`; recommended values are `0.0` or `0.1`), and `LLM_TIMEOUT` (default 60 seconds). It calls an OpenAI-compatible `/chat/completions` endpoint through `httpx`. The API key is never included in the prompt. If `LLM_BASE_URL` is missing, `GenerationUnavailableError` is raised. Recommended models are `Qwen/Qwen2.5-7B-Instruct` and `AITeamVN/GRPO-VI-Qwen2-7B-RAG`.
+
+## Evaluation
+
+`app/eval.py` contains pure-Python evaluation helpers:
+
+- `hit_at_k` and `mrr_at_k` score retrieved chunk IDs against relevant IDs;
+- `is_abstention` detects the fixed no-data response and common Vietnamese or English abstention phrases;
+- `abstention_rate` and `evaluate_abstention` report the fraction of cases where the system abstained;
+- `evaluate_cases` returns `EvalSummary` with `hit_at_k`, `mrr_at_k`, `abstention_rate`, and related counts.
 
 ## Example
 
 ```python
 from app.retriever import Retriever
+from app.generator import generate
 from shared.schema import IndexNotReadyError
 
-# Replace this with a call to the embedding model used to build the index.
 def embed_query(text: str) -> list[float]:
-    raise NotImplementedError
+    raise NotImplementedError  # use the embedding model that built the index
 
 try:
     retriever = Retriever.from_chroma(embed_query)
@@ -50,12 +127,9 @@ except IndexNotReadyError as exc:
     print(f"Retrieval is not available: {exc}")
 else:
     hits = retriever.retrieve("Học phí năm nay là bao nhiêu?")
-    for hit in hits:
-        source = hit.chunk.metadata.get("source_url")
-        print(hit.chunk.chunk_id, hit.rerank_score, source)
+    result = generate("Học phí năm nay là bao nhiêu?", hits)
+    print(result.to_json())
 ```
-
-Each `RetrievalHit` exposes `chunk`, `rrf_score`, `recency_boost`, and `rerank_score`. Use the `path` and `collection_name` arguments of `Retriever.from_chroma` to point at a different index location or collection.
 
 ## Setup and tests
 
@@ -64,4 +138,4 @@ pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-The retrieval tests run offline with synthetic chunks and do not require Chroma, `rank-bm25`, the BGE model, or network access. Running actual retrieval requires the packages listed in `requirements.txt`, a compatible index, and the reranker model already available locally. The retrieval pipeline has not been verified against a real UIT index or with a real model inference run.
+The test suite runs offline with synthetic chunks, a fake in-memory index, and fake LLM callables. It does not require Chroma, `rank-bm25`, the BGE model, a live LLM endpoint, or network access. Actual retrieval requires the packages in `requirements.txt`, a compatible index, and a locally available reranker model. Live generation requires an LLM callable or configured OpenAI-compatible endpoint. Neither the live retrieval stack nor a live model endpoint has been verified end to end in this repository.

@@ -1,6 +1,7 @@
 # Data files (heavy) - keep only placeholder
 data/*
 !data/.gitkeep
+!data/mock_chunks.jsonl
 
 # Env / secrets
 .env

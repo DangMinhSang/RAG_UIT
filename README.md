@@ -21,7 +21,14 @@ The three checks follow a credit-limit comparison across 2013 and 2026, validate
 - **Keep versions separate.** Use effective years to find evidence for each side of a comparison. Exclude superseded documents and leave missing years unfilled.
 - **Cite or abstain.** Use `Qwen/Qwen2.5-7B-Instruct` as the generation baseline. Check citations against retrieved sources and keep forum guidance distinct from formal policy.
 
-The Python pipeline and offline tests are available now. FastAPI and Streamlit are placeholders, not runnable services.
+## Open the research desk
+
+```sh
+python -m pip install "streamlit>=1.36"
+python -m streamlit run app/ui.py
+```
+
+Open [127.0.0.1:8501](http://127.0.0.1:8501). The interface and answers default to Vietnamese; select **English** to switch both. Try a credit-limit comparison and open its citations. Demo mode uses synthetic records and does not call a model. To connect your own index and local Qwen server, follow the [UI setup](docs/developer-guide.md#launch-the-ui). FastAPI is still a placeholder.
 
 ## Develop locally
 

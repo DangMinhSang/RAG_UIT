@@ -18,7 +18,7 @@ def open_collection(path: Path, name: str):
 
     import chromadb
 
-    client = chromadb.PersistentClient(path=str(path))
+    client = chromadb.PersistentClient(path=str(path), settings=chromadb.Settings(anonymized_telemetry=False))
     errors = getattr(chromadb, "errors", None)
     missing_errors = tuple(
         cls for label in ("NotFoundError", "InvalidCollectionException")

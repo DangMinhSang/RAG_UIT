@@ -2,7 +2,7 @@
 
 [Back to RAG_UIT](../README.md)
 
-This guide covers the Python retrieval and generation pipeline. [`app/api.py`](../app/api.py) and [`app/ui.py`](../app/ui.py) are placeholders; there is no web service or UI to start yet.
+This guide covers the Python retrieval and generation pipeline and the [Streamlit research desk](../app/ui.py). [`app/api.py`](../app/api.py) remains a FastAPI placeholder.
 
 ## Set up and test
 
@@ -14,6 +14,18 @@ python -m unittest discover -s tests -q
 ```
 
 The full suite runs offline once dependencies are installed. It does not need model weights, a Chroma index, or a live LLM endpoint. The [Quickstart](../README.md#quickstart) exercises a smaller integration suite with synthetic records and mocked model responses.
+
+## Launch the UI
+
+From the repository root, run `python -m streamlit run app/ui.py` and open `http://127.0.0.1:8501`. The checked-in Streamlit configuration binds to loopback and disables Streamlit usage statistics.
+
+**Language.** Vietnamese is the default. Choose **English** to switch labels, sample questions, and answers for the session. Switching language clears the previous answer and citations; run another lookup to see the answer in the selected language. Source titles and excerpts retain their original language. The selection does not translate questions or change how the index retrieves evidence.
+
+**Demo.** With Streamlit 1.36 or newer installed, the UI opens in demo mode. Select one of the three sample questions and click **Tra cứu** or **Look up**. The examples use synthetic records and scripted answers. They require no index, model weights, or model server, and do not send model requests.
+
+**Local retrieval.** Install `requirements.txt`; prepare the `uit_chunks` collection in `data/chroma/`; make the BGE weights available locally; and set `RAG_UIT_EMBEDDING_MODEL` to the directory for the model used to build the index. The UI uses `SentenceTransformer.encode()` as-is for query embeddings. If your indexing workflow needs custom query prefixes or preprocessing, use the Python pipeline with your own `embed_query` instead. Start your local OpenAI-compatible Qwen server, set `LLM_BASE_URL`, then select **Chỉ mục cục bộ** or **Local index**. The UI requests answers in the selected language; the model’s output and retrieval quality depend on the local setup. This mode never falls back to demo results.
+
+The UI accepts only literal loopback IPs (`127.0.0.1` or `[::1]`) for `LLM_BASE_URL`, with no credentials, query, or fragment in the URL. It does not use HTTP proxy environment variables or send API keys over plaintext HTTP. Use a curated, redacted index even when the server runs locally. Citation cards suppress links that contain query parameters or fragments, but the UI does not redact source titles, excerpts, or URL paths. Forum cards distinguish inferred staff roles from student or unknown roles; none are official policy. These restrictions apply to the UI, not to direct use of the Python client. Do not put credentials in the base URL or use plaintext HTTP to reach a remote model.
 
 ## Prepare an index
 

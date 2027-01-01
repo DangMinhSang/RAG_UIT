@@ -12,13 +12,14 @@ class RetrievalBackendTests(unittest.TestCase):
     backends = retrieval_backends
     def test_open_existing_without_embedding_function(self):
         client = Mock()
-        chroma = SimpleNamespace(PersistentClient=Mock(return_value=client))
+        chroma = SimpleNamespace(PersistentClient=Mock(return_value=client), Settings=Mock())
         path = Path(__file__).parent
         with patch.dict(sys.modules, {"chromadb": chroma}):
             self.assertIs(self.backends.open_collection(path, "chunks"), client.get_collection.return_value)
             with self.assertRaises(IndexNotReadyError):
                 self.backends.open_collection(path / "nonexistent-index", "chunks")
-        chroma.PersistentClient.assert_called_once_with(path=str(path))
+        chroma.Settings.assert_called_once_with(anonymized_telemetry=False)
+        chroma.PersistentClient.assert_called_once_with(path=str(path), settings=chroma.Settings.return_value)
         client.get_collection.assert_called_once_with(name="chunks", embedding_function=None)
 
     def test_dense_query_uses_embedding_and_preserves_rank_and_metadata(self):

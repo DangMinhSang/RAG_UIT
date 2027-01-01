@@ -12,9 +12,16 @@ from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from app.multi_year import plan_retrieval
-from app.prompting import NO_DATA_TEXT, ContextSource, format_prompt_blocks, split_prompt_messages
+from app.prompting import (
+    NO_DATA_BY_LANGUAGE,
+    NO_DATA_TEXT,
+    AnswerLanguage,
+    ContextSource,
+    format_prompt_blocks,
+    split_prompt_messages,
+)
 from app.retriever import RetrievalHit
-from shared.config import load_llm_config
+from shared.config import LLMConfig, load_llm_config
 from shared.schema import (
     chunk_effective_year,
     classify_forum_author,
@@ -59,6 +66,7 @@ class Citation:
     source_url: str | None
     published_date: str | None
     excerpt: str
+    author_role: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -272,7 +280,7 @@ def _context_source(source: _Source) -> ContextSource:
 
 
 def _render_prompt(
-    question: str, sources: Sequence[_Source], max_hits: int
+    question: str, sources: Sequence[_Source], max_hits: int, *, language: AnswerLanguage = "vi",
 ) -> tuple[str, tuple[_Source, ...]]:
     plan = plan_retrieval(question)
     blocks = _reindex_blocks(_plan_blocks(sources, plan.years, max_hits))
@@ -281,7 +289,7 @@ def _render_prompt(
         (year, tuple(_context_source(source) for source in items))
         for year, items in blocks
     ]
-    prompt = format_prompt_blocks(question, context_blocks)
+    prompt = format_prompt_blocks(question, context_blocks, language=language)
     return prompt, prompt_sources
 
 
@@ -382,6 +390,7 @@ def _citation(source: _Source, item: Mapping[str, Any] | None) -> Citation:
         source_url=source.source_url,
         published_date=source.published_date,
         excerpt=_excerpt(source, item.get("excerpt") if item is not None else None),
+        author_role=source.author_role,
     )
 
 
@@ -439,9 +448,10 @@ def _normalize(
     return _grounded(answer, _citation_items(raw), sources)
 
 
-def default_llm() -> LLM:
-    """Build an OpenAI-compatible chat client from the LLM_* environment variables."""
-    config = load_llm_config()
+def default_llm(*, config: LLMConfig | None = None, trust_env: bool = True) -> LLM:
+    """Build an OpenAI-compatible client from explicit settings or LLM_* variables."""
+    if config is None:
+        config = load_llm_config()
     if config.base_url is None:
         raise GenerationUnavailableError(
             "No LLM configured: pass llm=... or set LLM_BASE_URL"
@@ -461,7 +471,10 @@ def default_llm() -> LLM:
             "temperature": config.temperature,
         }
         body = bytearray()
-        with httpx.stream("POST", endpoint, json=payload, headers=headers, timeout=config.timeout) as response:
+        options = {} if trust_env else {"trust_env": False}
+        with httpx.stream(
+            "POST", endpoint, json=payload, headers=headers, timeout=config.timeout, **options
+        ) as response:
             response.raise_for_status()
             if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
                 raise ValueError("Unsupported LLM response content encoding")
@@ -487,6 +500,7 @@ def generate(
     llm: LLM | None = None,
     max_hits: int = MAX_SOURCES,
     max_source_chars: int = MAX_SOURCE_CHARS,
+    language: AnswerLanguage = "vi",
 ) -> GenerationResult:
     """Generate a grounded answer and validated citations from retrieval hits.
 
@@ -501,13 +515,13 @@ def generate(
         raise ValueError("max_source_chars must be positive")
     question = question.strip() if isinstance(question, str) else ""
     sources = _collect_sources(hits, max_source_chars)
+    no_data = GenerationResult(NO_DATA_BY_LANGUAGE[language], (), False)
     if not question or not sources:
-        return GenerationResult(NO_DATA_TEXT, (), False)
-    prompt, prompt_sources = _render_prompt(question, sources, max_hits)
+        return no_data
+    prompt, prompt_sources = _render_prompt(question, sources, max_hits, language=language)
     if not prompt_sources:
-        return GenerationResult(NO_DATA_TEXT, (), False)
+        return no_data
     model = llm if llm is not None else default_llm()
     raw = model(prompt)
-    if not isinstance(raw, str):
-        return GenerationResult(NO_DATA_TEXT, (), False)
-    return _normalize(_parse_json(raw), prompt_sources)
+    result = _normalize(_parse_json(raw) if isinstance(raw, str) else None, prompt_sources)
+    return result if result.has_answer else no_data

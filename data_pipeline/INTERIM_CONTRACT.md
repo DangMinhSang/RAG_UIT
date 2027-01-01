@@ -24,6 +24,8 @@ Mỗi dòng là 1 JSON object (UTF-8, `ensure_ascii=False`), 1 dòng cho mỗi *
 | `is_ocr` | bool | true nếu tài liệu được OCR |
 | `n_sections` | int | số phần trong `sections` |
 | `n_chars` | int | tổng số ký tự `text` của các section |
+| `status` | str | *(tuỳ chọn)* lifecycle của tài liệu; bỏ trống = `active`. Giá trị hợp lệ: `active`, `archived`, `superseded` (legacy `current` → `active`). Giá trị khác làm bỏ cả tài liệu, ghi lỗi vào thống kê chunking. |
+| `effective_year` | int \| str 4 chữ số | *(tuỳ chọn)* năm hiệu lực tường minh (1900–2099). Nếu bỏ trống, `chunking.py` lấy năm từ `date`/`published_date` dạng ISO của section hoặc tài liệu; không có ngày hợp lệ thì bỏ qua. |
 
 ## 2. File nội dung: `data/interim/<raw_kind>/<stem>.json`
 
@@ -42,7 +44,7 @@ Với `facebook` (posts.jsonl không có file riêng cho từng bài): mỗi bà
   "category": "...",
   "platform": "",
   "social_group": "",
-  "meta": {"pdf_kind": "text|ocr", "ocr_pages": 0, "portal": "ctsv"},
+  "meta": {"pdf_kind": "text|ocr", "ocr_pages": 0, "portal": "ctsv", "status": "active", "effective_year": 2024},
   "sections": [
     {
       "section_id": "0",
@@ -52,7 +54,9 @@ Với `facebook` (posts.jsonl không có file riêng cho từng bài): mỗi bà
       "url": "https://...",
       "author": "",
       "text": "Markdown đã làm sạch (NFC, chuẩn hoá khoảng trắng, tối đa \\n\\n)",
-      "meta": {}
+      "meta": {},
+      "status": "active",
+      "effective_year": 2024
     }
   ]
 }

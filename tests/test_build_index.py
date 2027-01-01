@@ -411,5 +411,72 @@ class LoadChunksTests(unittest.TestCase):
                         module.load_index_chunks(missing)
 
 
+class FlattenMetadataTests(unittest.TestCase):
+    def _record(self, **metadata):
+        return {
+            "chunk_id": "a" * 24,
+            "text": "Nội dung",
+            "source_type": "pdf",
+            "source_url": "https://daa.uit.edu.vn/qc.pdf",
+            "title": "Quy chế",
+            "published_date": "2026-09-01",
+            "category": "",
+            "metadata": {"content_hash": "abc", **metadata},
+        }
+
+    def test_flatten_keeps_status_and_normalizes_effective_year(self):
+        flat = module.flatten_metadata(self._record(status="archived", effective_year="2024"))
+        self.assertEqual(flat["status"], "archived")
+        self.assertEqual(flat["effective_year"], 2024)
+        self.assertIsInstance(flat["effective_year"], int)
+        flat = module.flatten_metadata(self._record())
+        self.assertEqual(flat["status"], "active")
+        self.assertNotIn("effective_year", flat)
+
+    def test_flatten_uses_top_level_status_when_metadata_missing(self):
+        record = self._record()
+        record["status"] = "superseded"
+        self.assertEqual(module.flatten_metadata(record)["status"], "superseded")
+        record = self._record(status="active")
+        record["status"] = "superseded"
+        self.assertEqual(module.flatten_metadata(record)["status"], "superseded")
+
+    def test_flatten_never_infers_year_from_published_date(self):
+        flat = module.flatten_metadata(self._record())
+        self.assertNotIn("effective_year", flat)
+        flat = module.flatten_metadata(self._record(effective_year=None))
+        self.assertNotIn("effective_year", flat)
+
+    def test_flatten_rejects_invalid_lifecycle_values_without_echoing_them(self):
+        for metadata in (
+            {"status": "private-status"},
+            {"effective_year": 1899},
+            {"effective_year": "private-year"},
+            {"effective_year": True},
+        ):
+            with self.subTest(metadata=metadata):
+                with self.assertRaises(ValueError) as caught:
+                    module.flatten_metadata(self._record(**metadata))
+                message = str(caught.exception)
+                self.assertNotIn("private", message)
+                self.assertNotIn("1899", message)
+
+    def test_flatten_matches_metadata_for_indexed_chunk(self):
+        chunks = [
+            Chunk("a" * 24, "Nội dung", "archived", "2026-09-01",
+                  {"status": "archived", "effective_year": "2024", "content_hash": "abc"},
+                  source_type="pdf", source_url="https://daa.uit.edu.vn/qc.pdf",
+                  title="Quy chế"),
+        ]
+        dumped = chunks[0].model_dump()
+        flat = module.flatten_metadata(dumped)
+        _, _, indexed = module.to_index_records(chunks)
+        self.assertEqual(flat["source_type"], "pdf")
+        self.assertEqual(flat["source_url"], "https://daa.uit.edu.vn/qc.pdf")
+        self.assertEqual(flat["title"], "Quy chế")
+        for key in ("status", "effective_year", "published_date"):
+            self.assertEqual(flat[key], indexed[0][key], key)
+
+
 if __name__ == "__main__":
     unittest.main()

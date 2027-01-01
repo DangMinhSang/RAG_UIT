@@ -541,5 +541,109 @@ class LoadChunksTests(unittest.TestCase):
                 self.assertEqual(len({c.chunk_id for c in chunks}), len(chunks))
 
 
+class PipelineLifecycleMetadataTests(unittest.TestCase):
+    def _build(self, doc, *, section_overrides=None, doc_meta=None):
+        from data_pipeline.chunking import build_chunks, write_chunks
+
+        section = {
+            "section_id": "0",
+            "kind": "document",
+            "title": doc.get("title", ""),
+            "date": doc.get("published_date", ""),
+            "url": doc.get("source_url", ""),
+            "author": "",
+            "text": "Nội dung quy định về học phí và tín chỉ của sinh viên UIT.",
+            "meta": {},
+        }
+        section.update(section_overrides or {})
+        payload = {
+            "doc_id": "a" * 12,
+            "source_type": "pdf",
+            "source_url": "https://daa.uit.edu.vn/quy-che.pdf",
+            "title": "Quy chế đào tạo",
+            "published_date": "2026-09-01",
+            "category": "",
+            "platform": "",
+            "social_group": "",
+            "meta": doc_meta or {},
+            "sections": [section],
+        }
+        payload.update(doc)
+        with TemporaryDirectory() as tmp:
+            interim = Path(tmp)
+            (interim / "manifest_interim.jsonl").write_text(
+                json.dumps(
+                    {
+                        "doc_id": payload["doc_id"],
+                        "raw_file": "pdfs/x.pdf",
+                        "raw_kind": "pdf",
+                        "source_type": payload["source_type"],
+                        "source_url": payload["source_url"],
+                        "title": payload["title"],
+                        "published_date": payload["published_date"],
+                        "category": payload["category"],
+                        "platform": "",
+                        "social_group": "",
+                        "interim_file": "pdfs/x.json",
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (interim / "pdfs").mkdir()
+            (interim / "pdfs" / "x.json").write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            chunks, stats = build_chunks(interim)
+            out = write_chunks(chunks, interim / "chunks.jsonl")
+            written = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        return chunks, stats, written
+
+    def test_build_chunks_supplies_status_and_effective_year_metadata(self):
+        chunks, stats, written = self._build({})
+        self.assertEqual(stats["errors"], [])
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0].metadata["status"], "active")
+        self.assertEqual(chunks[0].metadata["effective_year"], 2026)
+        self.assertEqual(written[0]["metadata"]["status"], "active")
+        self.assertEqual(written[0]["metadata"]["effective_year"], 2026)
+        self.assertEqual("status" not in written[0], True)
+
+    def test_explicit_lifecycle_fields_override_date_and_merge_restrictively(self):
+        chunks, stats, written = self._build(
+            {"status": "archived", "effective_year": "2024"},
+            section_overrides={"status": "active", "meta": {"status": "superseded"}},
+        )
+        self.assertEqual(stats["errors"], [])
+        self.assertEqual(chunks[0].metadata["status"], "superseded")
+        self.assertEqual(chunks[0].metadata["effective_year"], 2024)
+        self.assertEqual(written[0]["metadata"]["status"], "superseded")
+        self.assertEqual(written[0]["metadata"]["effective_year"], 2024)
+
+    def test_section_date_sets_effective_year_and_missing_date_omits_it(self):
+        chunks, _, _ = self._build({}, section_overrides={"date": "2019-03-04"})
+        self.assertEqual(chunks[0].metadata["effective_year"], 2019)
+        chunks, _, written = self._build({"published_date": ""})
+        self.assertNotIn("effective_year", chunks[0].metadata)
+        self.assertNotIn("effective_year", written[0]["metadata"])
+        self.assertEqual(chunks[0].metadata["status"], "active")
+
+    def test_explicit_year_from_doc_meta_and_invalid_values_are_rejected(self):
+        chunks, stats, _ = self._build({}, doc_meta={"effective_year": 2030})
+        self.assertEqual(stats["errors"], [])
+        self.assertEqual(chunks[0].metadata["effective_year"], 2030)
+        chunks, stats, _ = self._build({"effective_year": "1899"})
+        self.assertEqual(chunks, [])
+        self.assertEqual(len(stats["errors"]), 1)
+        self.assertIn("effective_year", stats["errors"][0]["error"])
+        self.assertNotIn("1899", stats["errors"][0]["error"])
+        chunks, stats, _ = self._build({}, section_overrides={"status": "private-status"})
+        self.assertEqual(chunks, [])
+        self.assertEqual(len(stats["errors"]), 1)
+        self.assertIn("status", stats["errors"][0]["error"])
+        self.assertNotIn("private-status", stats["errors"][0]["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

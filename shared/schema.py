@@ -268,6 +268,8 @@ KNOWN_METADATA_KEYS = (
     "has_table",
     "token_count",
     "content_hash",
+    "status",
+    "effective_year",
 )
 
 

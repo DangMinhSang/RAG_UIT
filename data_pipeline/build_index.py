@@ -137,7 +137,10 @@ def _validated_effective_year(value: object, label: str) -> int | None:
         if len(digits) == 4:
             year = int(digits)
     if not _MIN_YEAR <= year <= _MAX_YEAR:
-        raise ValueError(f"{label}: effective_year must be an integer year 1900-2099; got {value!r}")
+        raise ValueError(
+            f"{label}: effective_year must be an integer year 1900-2099; "
+            f"received type {type(value).__name__}"
+        )
     return year
 
 
@@ -378,7 +381,16 @@ def load_chunks(path: Path | None = None) -> list[dict[str, Any]]:
 
 def flatten_metadata(chunk: dict[str, Any]) -> dict[str, Any]:
     """Metadata phẳng (scalar) cho dense store: top-level fields + metadata dict."""
-    md = chunk.get("metadata") or {}
+    md = dict(chunk.get("metadata") or {})
+    status = resolve_chunk_status(
+        chunk.get("status") if chunk.get("status") is not None else "active",
+        md.get("status"),
+        location="chunk metadata",
+    )
+    year = _validated_effective_year(md.get("effective_year"), "chunk metadata")
+    if year is not None:
+        md["effective_year"] = year
+    md["status"] = status
     flat: dict[str, Any] = {
         "source_type": str(chunk.get("source_type") or ""),
         "source_url": str(chunk.get("source_url") or ""),

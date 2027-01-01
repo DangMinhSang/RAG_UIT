@@ -51,7 +51,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from shared import config
 from shared.config import CHUNKS_PATH, INTERIM_DIR, PROCESSED_DIR
-from shared.schema import Chunk, resolve_chunk_status
+from shared.schema import Chunk, is_valid_iso_date, resolve_chunk_status
 from data_pipeline.parsers import normalize as nz
 
 logger = logging.getLogger("data_pipeline.chunking")
@@ -1435,6 +1435,84 @@ def _author_from_doc(doc: dict) -> str:
 
 # =========================================================================== doc-level driver
 
+_ISO_DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+_YEAR_RE = re.compile(r"\A[0-9]+\Z")
+_MIN_YEAR = 1900
+_MAX_YEAR = 2099
+
+
+def _mapping_or_empty(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _lifecycle_status(doc: Mapping[str, Any], sec: Mapping[str, Any]) -> str:
+    """Merge optional ``status`` fields conservatively across doc and section."""
+    resolved = "active"
+    for location, source, nested in (
+        ("section", sec, _mapping_or_empty(sec.get("meta"))),
+        ("document", doc, _mapping_or_empty(doc.get("meta"))),
+    ):
+        primary = source.get("status")
+        nested_status = nested.get("status")
+        if primary is None and nested_status is None:
+            continue
+        status = resolve_chunk_status(
+            "active" if primary is None else primary,
+            nested_status,
+            location=location,
+        )
+        resolved = resolve_chunk_status(resolved, status)
+    return resolved
+
+
+def _explicit_effective_year(doc: Mapping[str, Any], sec: Mapping[str, Any]) -> int | None:
+    """Validate an explicit ``effective_year`` (section first, then document)."""
+    value: Any = None
+    location = "document"
+    for location, source in (
+        ("section.meta", _mapping_or_empty(sec.get("meta"))),
+        ("section", sec),
+        ("document.meta", _mapping_or_empty(doc.get("meta"))),
+        ("document", doc),
+    ):
+        candidate = source.get("effective_year")
+        if candidate is not None:
+            value = candidate
+            break
+    if value is None:
+        return None
+    year = None
+    if isinstance(value, int) and not isinstance(value, bool):
+        year = value
+    elif isinstance(value, str) and _YEAR_RE.match(value.strip()):
+        digits = value.strip().lstrip("0")
+        if len(digits) == 4:
+            year = int(digits)
+    if year is None or not _MIN_YEAR <= year <= _MAX_YEAR:
+        raise ValueError(
+            f"{location}: effective_year must be an integer year 1900-2099; "
+            f"received type {type(value).__name__}"
+        )
+    return year
+
+
+def _year_from_iso_date(value: Any) -> int | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not _ISO_DATE_RE.match(text) or not is_valid_iso_date(text):
+        return None
+    year = int(text[:4])
+    return year if _MIN_YEAR <= year <= _MAX_YEAR else None
+
+
+def _lifecycle_effective_year(doc: Mapping[str, Any], sec: Mapping[str, Any], date: str) -> int | None:
+    """Explicit year wins; otherwise derive it from the document/section date at ingestion."""
+    explicit = _explicit_effective_year(doc, sec)
+    if explicit is not None:
+        return explicit
+    return _year_from_iso_date(date)
+
 
 def _chunk_section(doc: dict, sec: dict) -> list[ChunkOut]:
     """Chọn chiến lược chunking cho 1 section theo loại tài liệu."""
@@ -1558,6 +1636,8 @@ def build_chunks(interim_dir: Path | None = None, *, limit_docs: int | None = No
                 sec_title = (sec.get("title") or doc.get("title") or "(không tiêu đề)").strip()
                 sec_date = (sec.get("date") or doc.get("published_date") or "").strip()
                 sec_date = nz.to_iso_date(sec_date) if sec_date else ""
+                chunk_status = _lifecycle_status(doc, sec)
+                effective_year = _lifecycle_effective_year(doc, sec, sec_date)
                 for co in outs:
                     cidx = co.chunk_index
                     cid = _hash_chunk(sec_url, cidx)
@@ -1583,10 +1663,14 @@ def build_chunks(interim_dir: Path | None = None, *, limit_docs: int | None = No
                         meta.setdefault("source_file", doc["meta"]["raw_file"])
                     # content hash (ổn định theo nội dung, để phát hiện thay đổi nếu cần)
                     meta["content_hash"] = hashlib.sha1(co.text.encode("utf-8")).hexdigest()[:16]
+                    meta["status"] = chunk_status
+                    if effective_year is not None:
+                        meta["effective_year"] = effective_year
                     try:
                         chunk = Chunk(
                             chunk_id=cid,
                             text=co.text,
+                            status=chunk_status,
                             source_type=stype,  # type: ignore[arg-type]
                             source_url=sec_url,
                             title=sec_title or "(không tiêu đề)",

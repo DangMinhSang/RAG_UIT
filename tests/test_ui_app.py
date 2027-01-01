@@ -49,6 +49,11 @@ class StreamlitWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(questions), 3)
         self.assertNotIn("", questions)
 
+    def test_source_pane_guides_user_before_first_lookup(self):
+        self.assertIn("Nguồn đối chiếu", [heading.value for heading in self.app.subheader])
+        self.assertTrue(any("Nguồn sẽ hiện" in item.value for item in self.app.caption))
+        self.assertFalse(self.app.get("link_button"))
+
     def test_vietnamese_is_default(self):
         self.assertEqual(self.app.radio(key="language").value, "vi")
         self.assertIn("Đặt câu hỏi", [heading.value for heading in self.app.subheader])

@@ -1,5 +1,6 @@
 """Bilingual Streamlit research desk. Run from the repository root."""
 
+from base64 import b64encode
 from html import escape
 from pathlib import Path
 
@@ -24,22 +25,40 @@ from shared.schema import IndexNotReadyError, source_url_host
 
 _SOURCE_LABEL_KEYS = {"pdf": "pdf", "forum": "forum", "facebook": "facebook",
                       "facebook_post": "facebook", "html": "web", "web": "web"}
-HERO = """
+MASTHEAD = """
 <header class="research-header" lang="{language}">
-  <div class="research-signature"><span class="research-mark" aria-hidden="true"></span>RAG_UIT</div>
   <div class="research-intro">
-    <div>
-      <h1>{title}</h1>
-      <p>{intro}</p>
-    </div>
-    <div class="archive-art" aria-hidden="true">
-      <div class="archive-card archive-card-a"><span>2013</span><i></i><i></i></div>
-      <div class="archive-card archive-card-b"><span>2026</span><i></i><i></i></div>
-      <div class="archive-tab"></div>
-    </div>
+    <div class="research-signature"><span class="research-mark" aria-hidden="true"></span>RAG_UIT</div>
+    <h1>{title}</h1>
+    <p>{intro}</p>
   </div>
+  <img class="archive-art" src="{art}" alt="" width="376" height="188">
 </header>
 """
+
+# st.html strips inline SVG. Render trusted, static artwork as an inert image.
+_ARCHIVE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 376 188"
+  font-family="Georgia, serif" font-size="32" font-weight="600">
+    <g fill="none" stroke="#6c89a6" stroke-width="1">
+      <path d="M0 36h376M0 70h376M0 104h376M0 138h376M0 172h376" opacity=".28" />
+      <path d="M328 12v164M354 12v164" opacity=".34" />
+      <path d="M29 136h28l13-18h34m192-56h20l13-18h45" />
+      <circle cx="29" cy="136" r="3" fill="#142b46" />
+      <circle cx="373" cy="44" r="3" fill="#142b46" />
+    </g>
+    <g transform="translate(91 34) rotate(-11 60 66)">
+      <path d="M0 0h99l21 21v112H0z" fill="#dce8f3" stroke="#a5bad1" />
+      <path d="M99 0v21h21M18 72h84m-84 14h84m-84 14h50" fill="none" stroke="#748fab" />
+      <text x="18" y="55" fill="#142b46">2013</text>
+    </g>
+    <g transform="translate(192 20) rotate(8 60 66)">
+      <path d="M0 0h98l22 22v112H0z" fill="#204d85" stroke="#91aecb" />
+      <path d="M98 0v22h22M18 72h84m-84 14h84m-84 14h45" fill="none" stroke="#aac0d8" />
+      <text x="18" y="55" fill="#fff">2026</text>
+      <path d="M85 116h17v36l-8.5-5-8.5 5z" fill="#e8b45f" />
+    </g>
+</svg>"""
+_ARCHIVE_ART = "data:image/svg+xml;base64," + b64encode(_ARCHIVE_SVG.encode("utf-8")).decode("ascii")
 
 
 def _clear_result() -> None:
@@ -73,9 +92,10 @@ def _lookup(question: str, *, demo: bool, language: AnswerLanguage) -> Generatio
 
 
 def _source_panel(result: GenerationResult | None, copy: dict[str, str], *, demo: bool) -> None:
-    if result is None or not result.citations:
-        return
     st.subheader(copy["sources"])
+    if result is None or not result.citations:
+        st.caption(copy["sources_idle" if result is None else "sources_empty"])
+        return
     st.caption(copy["source_note"])
     for source in result.citations:
         label = copy[_SOURCE_LABEL_KEYS.get(source.source_type, "other_source")]
@@ -107,32 +127,53 @@ def main() -> None:
     st.set_page_config(page_title=copy["title"], layout="wide", initial_sidebar_state="collapsed")
     styles = Path(__file__).with_name("ui.css").read_text(encoding="utf-8")
     st.html(f"<style>{styles}</style>")
-    st.radio("Ngôn ngữ / Language", ("vi", "en"), format_func=LANGUAGE_LABELS.__getitem__,
-             horizontal=True, key="language", on_change=_change_language)
-    st.html(HERO.format(language=language, title=escape(copy["title"]), intro=escape(copy["intro"])))
+    st.html(MASTHEAD.format(language=language, art=_ARCHIVE_ART,
+                            title=escape(copy["title"]), intro=escape(copy["intro"])))
 
-    # Keep data source selected even when older Streamlit versions change widget IDs for translated labels.
-    mode = st.session_state.get("workspace_mode", "demo")
-    st.session_state.workspace_mode = mode
+    # Keep the data source selected even when translated labels change widget IDs.
+    st.session_state.workspace_mode = st.session_state.get("workspace_mode", "demo")
+    with st.container(key="desk_toolbar"):
+        mode_col, language_col, status_col = st.columns([1.25, 1, 1], gap="medium", vertical_alignment="center")
+        with mode_col:
+            mode = st.radio(copy["data_source"], ("demo", "local"), format_func=copy.__getitem__,
+                            horizontal=True, key="workspace_mode", on_change=_change_mode)
+        with language_col:
+            st.radio("Ngôn ngữ / Language", ("vi", "en"), format_func=LANGUAGE_LABELS.__getitem__,
+                     horizontal=True, key="language", on_change=_change_language)
+        with status_col:
+            st.html(f'<p class="desk-local-status">{escape(copy["local_workspace"])}</p>')
     demo = mode == "demo"
-    main_col, side_col = st.columns([2.05, 1], gap="large")
 
-    with main_col:
-        st.subheader(copy["ask"])
+    # Keep reading order on narrow screens: lookup, sources, then optional guidance.
+    main_col, source_col, guide_col = st.columns([2.6, 1.3, 1], gap="medium")
+    with guide_col, st.container(key="guide_pane"):
+        if demo:
+            st.subheader(copy["examples"])
+            st.caption(copy["example_hint"])
+            for index, example in enumerate(DEMO_EXAMPLES[language]):
+                st.button(example.label, key=f"example_{index}", on_click=_select_example,
+                          args=(example.question,), width="stretch")
+            st.caption(copy["demo_scope"])
+            st.divider()
+        with st.expander(copy["reading_guide"]):
+            st.markdown(f'- {copy["reading_year"]}\n- {copy["reading_source"]}')
+        if not demo:
+            st.caption(copy["local_scope"])
+            with st.expander(copy["setup"]):
+                st.markdown(copy["setup_hint"])
+
+    with main_col, st.container(key="query_sheet"):
+        st.subheader(copy["ask"], anchor="lookup")
         if demo:
             st.caption(copy["demo_notice"])
-            with st.expander(copy["examples"]):
-                for index, example in enumerate(DEMO_EXAMPLES[language]):
-                    st.button(example.label, key=f"example_{index}", on_click=_select_example,
-                              args=(example.question,), use_container_width=True)
         with st.form("lookup_form", border=False):
             question = st.text_area(
                 copy["question"], key="question", height=112, max_chars=600,
                 placeholder=copy["placeholder"],
             )
-            submit_col, hint_col = st.columns([1, 3])
+            submit_col, hint_col = st.columns([1, 2.8], vertical_alignment="center")
             with submit_col:
-                submitted = st.form_submit_button(copy["submit"], type="primary", use_container_width=True)
+                submitted = st.form_submit_button(copy["submit"], type="primary", width="stretch")
             with hint_col:
                 st.caption(copy["year_hint"])
 
@@ -156,26 +197,20 @@ def main() -> None:
                     st.error(copy["lookup_failed"])
 
         result = st.session_state.get("lookup_result")
-        if result is not None:
+        st.divider()
+        if result is None:
+            with st.container(key="answer_empty"):
+                st.caption(copy["idle_answer"])
+        else:
             st.subheader(copy["answer"])
-            if demo:
-                st.caption(copy["demo_answer"])
             if result.has_answer:
+                st.caption(copy["demo_answer" if demo else "review_answer"])
                 st.html(render_answer(result.answer, language=language))
             else:
                 st.info(result.answer)
                 st.caption(copy["no_data_hint"])
 
-    with side_col:
-        st.subheader(copy["scope"])
-        st.radio(copy["data_source"], ("demo", "local"), format_func=copy.__getitem__,
-                 key="workspace_mode", on_change=_change_mode)
-        if demo:
-            st.caption(copy["demo_scope"])
-        else:
-            st.caption(copy["local_scope"])
-            with st.expander(copy["setup"]):
-                st.markdown(copy["setup_hint"])
+    with source_col, st.container(key="source_pane"):
         _source_panel(result, copy, demo=demo)
 
     st.html(f'<footer class="research-footer" lang="{language}">{escape(copy["footer"])}</footer>')

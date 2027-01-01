@@ -24,7 +24,7 @@ The three checks follow a credit-limit comparison across 2013 and 2026, validate
 ## Open the research desk
 
 ```sh
-python -m pip install "streamlit>=1.36"
+python -m pip install "streamlit>=1.50"
 python -m streamlit run app/ui.py
 ```
 

@@ -1,21 +1,25 @@
 # Core
 pydantic>=2.7
 python-dotenv>=1.0
+pyyaml>=6.0
 
-# Data pipeline
-pypdf>=4.2
-python-docx>=1.1
+# Data pipeline – parsing (Bước 2)
+pymupdf>=1.24          # fitz – đọc PDF text layer
+pymupdf4llm>=0.0.10    # PDF → Markdown (giữ bảng)
+pytesseract>=0.3.10    # OCR PDF scan (cần Tesseract + tessdata vie cài ngoài)
 beautifulsoup4>=4.12
+lxml>=5.0
 requests>=2.32
+tqdm>=4.66
+
+# Data pipeline – index (Bước 4)
 sentence-transformers>=3.0
-
-# Vector DB
+torch>=2.2             # bản CPU đủ dùng; CUDA nếu muốn embed nhanh
 chromadb>=0.5
-
-# Retrieval
+qdrant-client>=1.9     # tuỳ chọn – chỉ dùng khi VECTOR_DB_TYPE=qdrant
 rank-bm25>=0.2.2
 
-# App
+# App (Người B)
 fastapi>=0.111
 uvicorn[standard]>=0.30
 streamlit>=1.36

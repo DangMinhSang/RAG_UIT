@@ -143,6 +143,8 @@ class AbstentionTests(unittest.TestCase):
         for text in (
             "Tôi đã kiểm tra. Không có thông tin về học bổng này.",
             "The provided context does not contain information about this scholarship.",
+            "Unfortunately: I do not know the answer.",
+            "**I do not know the answer.**",
             unicodedata.normalize("NFD", "Xin lỗi, tôi không biết câu trả lời."),
         ):
             with self.subTest(text=text):

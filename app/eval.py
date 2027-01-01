@@ -75,7 +75,7 @@ _QUOTED_TEXT = re.compile(
 )
 _CLAUSE_BREAKS = re.compile(r"[.!?;,\r\n…]+")
 _CLAUSE_MARKER = re.compile(
-    r"(?:(?:hiện tại|hiện giờ|rất tiếc(?: là)?|xin lỗi|currently|unfortunately|sorry) )?"
+    r"(?:(?:hiện tại|hiện giờ|rất tiếc(?: là)?|xin lỗi|currently|unfortunately|sorry)(?: *: *| ))?"
     r"(?:(?:tôi|mình|chúng tôi|dữ liệu hiện có|nguồn dữ liệu|"
     r"i(?: am|'m)?|we|(?:the )?(?:provided |available )?(?:context|sources?)) )?"
     rf"(?:{'|'.join(map(re.escape, ABSTENTION_MARKERS))})\b"
@@ -101,7 +101,7 @@ def _has_abstention_marker(normalized: str) -> bool:
         text = text[1:-1]
     unquoted = _QUOTED_TEXT.sub('"', text)
     return any(
-        _CLAUSE_MARKER.match(" ".join(clause.lstrip(" \t([{").split()))
+        _CLAUSE_MARKER.match(" ".join(clause.lstrip(" \t([{*_").split()))
         for clause in _CLAUSE_BREAKS.split(unquoted)
     )
 

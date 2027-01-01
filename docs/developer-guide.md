@@ -1,0 +1,90 @@
+# Developer guide
+
+[Back to RAG_UIT](../README.md)
+
+This guide covers the Python retrieval and generation pipeline. [`app/api.py`](../app/api.py) and [`app/ui.py`](../app/ui.py) are placeholders; there is no web service or UI to start yet.
+
+## Set up and test
+
+From the repository root, preferably in a virtual environment:
+
+```sh
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -q
+```
+
+The full suite runs offline once dependencies are installed. It does not need model weights, a Chroma index, or a live LLM endpoint. The [Quickstart](../README.md#quickstart) exercises a smaller integration suite with synthetic records and mocked model responses.
+
+## Prepare an index
+
+1. Load JSONL with [`load_chunks()`](../data_pipeline/chunking.py). It accepts flat and nested records. Pass a `ChunkingConfig` to split documents into stable chunks; its defaults are 800 characters, 100 characters of overlap, and a minimum chunk length of 40.
+2. Pass the chunks and an `embed_documents` callable to [`build_index()`](../data_pipeline/build_index.py). It validates record metadata, embedding batch sizes, dimensions, and finite values. It does not load an embedding model or call a network service on its own.
+3. Open the finished collection with [`Retriever.from_chroma(embed_query)`](../app/retriever.py). Use the same embedding model for indexing and query search. The default collection is `uit_chunks` under `data/chroma/`. BM25 takes a snapshot at initialization; after replacing the collection offline, create a new retriever.
+
+The [six sample records](../data/mock_chunks.jsonl) are synthetic, including both regulation versions, a Facebook announcement, two forum examples, and a secondary guide. Do not use their values as official guidance or as a training dataset.
+
+## Retrieve and compare
+
+- Queries use NFC normalization, lowercase, collapsed whitespace, and whole-token expansion from [`app/uit_synonyms.json`](../app/uit_synonyms.json). Vietnamese diacritics stay intact.
+- Dense Chroma and sparse BM25 search run in parallel. Reciprocal Rank Fusion (`k = 60`) merges up to 20 candidates per backend and deduplicates by `chunk_id`. Year and lifecycle filters run after candidate selection, so eligible documents below both cutoffs can be missed.
+- Normal questions retrieve `active` chunks. Year-specific queries and comparisons can also include `archived` chunks; `superseded` chunks are always excluded. Legacy `current` means `active`. If top-level and nested statuses disagree, the most restrictive wins.
+- A specified year must match `effective_year` exactly. It is read from metadata (1900–2099), never inferred from `published_date`. A range such as `2025–2026` stays intact and does not by itself trigger a comparison. Time cues such as `mới nhất` allow a small publication-date boost.
+- The local `BAAI/bge-reranker-v2-m3` reranks up to 20 candidates per search. `retrieve()` returns at most five unique hits with finite scores strictly above `min_score` (default `0.0`, not calibrated). Empty queries return no hits. An unavailable index or reranker raises `IndexNotReadyError`. The reranker does not download weights.
+
+For a comparison, `retrieve_by_year()` searches each requested year separately and returns up to three hits per year by default. It keeps empty year groups instead of filling them with evidence from another year.
+
+```python
+from app.generator import generate
+from app.retriever import Retriever
+
+
+def compare_years(retriever: Retriever) -> str:
+    question = "So sánh số tín chỉ tối đa năm 2013 và 2026"
+    groups = retriever.retrieve_by_year(question)
+    hits = [hit for group in groups for hit in group.hits]
+    return generate(question, hits, max_hits=max(1, 3 * len(groups))).to_json()
+```
+
+For a normal question, pass `retriever.retrieve(question)` directly to `generate()`.
+
+## Source authority
+
+| Level | Intended use in a curated index |
+| --- | --- |
+| `high` | Official UIT documents on `uit.edu.vn` and its subdomains |
+| `medium_high` | Guidance from likely teacher or staff accounts on the UIT forum |
+| `medium` | Official UIT, faculty, or office Facebook announcements |
+| `low` | Secondary sources and reference material |
+| `community` | Student or unknown-role comments, plus records with rejected URLs |
+
+Forum roles are inferred from account names, not verified identities. `system` and common placeholders are untrusted. Recognized student IDs in author fields are masked as `Sinh viên (1234****)`; Unicode variants may be masked without inferring a student role. Name masking is not comprehensive: unusual labels or separated IDs can escape it. Post text, titles, other metadata fields, and URLs are not covered by it.
+
+Citation URLs must pass HTTP(S) URL validation. Rejected URLs are omitted from citations. A record declared as a forum post without a valid URL may still carry a forum label and commenter attribution, but stays at `community`. Treat this as unverified metadata, not proof that the post came from UIT. Likewise, a valid hostname does not establish document authenticity or Facebook page ownership. Use a curated index and review or redact records before sending them to any LLM endpoint.
+
+## Generate answers and citations
+
+[`app/prompting.py`](../app/prompting.py) separates policy from evidence. The prompt escapes question text and source fields, groups evidence in `<context>` blocks by year, and numbers sources as `[1]`, `[2]`, and so on. It instructs the LLM to answer in Vietnamese from the supplied context, identify forum guidance as distinct from formal policy, and show both sources when newer information conflicts with an older rule. Comparison tables keep a column for each requested year and use `Chưa có dữ liệu trong hệ thống` when evidence is missing.
+
+[`generate()`](../app/generator.py) validates one JSON object with `answer`, `citations`, and `has_answer`. It accepts a single enclosing code fence and caps model content at 65,536 characters. Citation metadata comes from retrieved chunks. An accepted answer needs nonempty text and at least one valid citation or marker; this checks source references, not whether every claim follows from its source. If no evidence qualifies, generation skips the model. Abstention or malformed model output returns the fixed Vietnamese no-data response.
+
+### Configure Qwen
+
+[`Qwen/Qwen2.5-7B-Instruct`](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) is the generation baseline, not the embedding model or reranker. Once a model server is running, set these values (PowerShell example):
+
+```powershell
+$env:LLM_BASE_URL = "http://127.0.0.1:8000/v1"
+$env:LLM_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+$env:LLM_TEMPERATURE = "0.0"
+```
+
+The client uses an OpenAI-compatible `/chat/completions` endpoint. It sends policy as a `system` message and evidence and question as a `user` message. Optional `LLM_API_KEY` goes in the authorization header; `LLM_TIMEOUT` defaults to 60 seconds. HTTP responses must be uncompressed ordinary JSON and at most 1 MiB, independent of the model-content character limit. Use `llm=...` to inject a callable for offline tests. With usable evidence but no callable or configured endpoint, generation raises `GenerationUnavailableError`. The live retrieval stack and live model endpoint have not been verified end to end.
+
+### Fine-tune and evaluate
+
+Build training inputs with `app.generator.build_prompt()` and `app.prompting.split_prompt_messages()`. Append an `assistant` message containing the expected JSON, then apply the Qwen tokenizer's chat template. Train evidence use, citation, and abstention; keep changing rules and numbers in the index. Keep real training examples and checkpoints local. Hold out entire documents and their revisions, then compare base and tuned models on the same questions, retrieved evidence, and decoding settings.
+
+[`app/eval.py`](../app/eval.py) reports `Hit@K` and `MRR@K` against relevant chunk IDs, and `Abstention Rate` across evaluation cases. Track accuracy and citation support separately: better retrieval scores do not guarantee better answers.
+
+## Repository boundaries
+
+Keep crawled content, crawler code, logs, prepared indexes, model checkpoints, and credentials out of commits. [`shared/schema.py`](../shared/schema.py) defines chunk metadata; [`shared/config.py`](../shared/config.py) defines LLM settings. The offline test suite uses synthetic fixtures only.

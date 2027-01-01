@@ -5,6 +5,10 @@ import sys
 import unittest
 from datetime import date
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from data_pipeline.build_index import load_index_chunks, to_index_records
+from data_pipeline.chunking import ChunkingConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MOCK_FILE = REPO_ROOT / "data" / "mock_chunks.jsonl"
@@ -190,6 +194,23 @@ class MockChunksTest(unittest.TestCase):
         self.assertEqual(record["effective_year"], 2026)
         self.assertTrue(record["source_url"].startswith("https://example.com/"))
         self.assertNotIn("uit.edu.vn", record["source_url"])
+
+    def test_legacy_bom_fixture_indexes_with_stable_ids_and_clean_metadata(self):
+        record = dict(self.records[0], status="current")
+        record.pop("published_date")
+        record["metadata"] = {"published_date": ""}
+        config = ChunkingConfig(chunk_size=80, chunk_overlap=10, min_chunk_chars=20)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.jsonl"
+            path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8-sig")
+            rows = load_index_chunks(path, chunking_config=config)
+            self.assertEqual(rows, load_index_chunks(path, chunking_config=config))
+        ids, documents, metadatas = to_index_records(rows)
+        self.assertGreater(len(ids), 1)
+        self.assertEqual(len(set(ids)), len(ids))
+        self.assertTrue(all(20 <= len(text) <= 80 for text in documents))
+        self.assertEqual({metadata["status"] for metadata in metadatas}, {"active"})
+        self.assertTrue(all("published_date" not in metadata for metadata in metadatas))
 
     def test_git_check_ignore_behavior(self):
         self.assertNotEqual(run_check_ignore("data/mock_chunks.jsonl"), 0)

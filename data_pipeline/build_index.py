@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date
 from math import isfinite
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
-from shared.schema import Chunk
+from shared.schema import SOURCE_STATUSES, Chunk, chunk_status
 
 if TYPE_CHECKING:
     from data_pipeline.chunking import ChunkingConfig
@@ -23,7 +23,10 @@ DEFAULT_INDEX_PATH = Path(__file__).resolve().parents[1] / "data" / "chroma"
 DEFAULT_COLLECTION_NAME = "uit_chunks"
 MOCK_CHUNKS_PATH = Path(__file__).resolve().parents[1] / "data" / "mock_chunks.jsonl"
 
-_ALLOWED_STATUSES = frozenset({"active", "archived", "superseded"})
+_MetadataScalar: TypeAlias = str | bool | int | float
+_JsonValue: TypeAlias = _MetadataScalar | None | list["_JsonValue"] | dict[str, "_JsonValue"]
+_IndexMetadata: TypeAlias = dict[str, _MetadataScalar]
+_IndexRecords: TypeAlias = tuple[list[str], list[str], list[_IndexMetadata]]
 _DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _DIGITS_RE = re.compile(r"\A[0-9]+\Z")
 _MIN_YEAR = 1900
@@ -31,19 +34,29 @@ _MAX_YEAR = 2099
 _MISSING_COLLECTION_ERRORS = ("NotFoundError", "InvalidCollectionException")
 
 
-def validate_chunks(chunks: Sequence[Chunk]) -> None:
-    """Reject chunks that cannot be safely written to the index."""
-    if isinstance(chunks, (str, bytes)):
-        raise ValueError("chunks must be a non-empty sequence of Chunk")
+def _chunk_rows(chunks: Iterable[Chunk]) -> list[Chunk]:
+    if isinstance(chunks, (str, bytes, Mapping)):
+        raise ValueError("chunks must be a non-empty iterable of Chunk")
     try:
-        rows = list(chunks)
+        return list(chunks)
     except TypeError as exc:
-        raise ValueError("chunks must be a non-empty sequence of Chunk") from exc
+        raise ValueError("chunks must be a non-empty iterable of Chunk") from exc
+
+
+def validate_chunks(chunks: Iterable[Chunk]) -> None:
+    """Reject chunks that cannot be safely written to the index."""
+    _validated_metadatas(_chunk_rows(chunks))
+
+
+def _validated_metadatas(rows: Sequence[Chunk]) -> list[_IndexMetadata]:
     if not rows:
         raise ValueError("chunks must not be empty")
 
     seen_ids: set[str] = set()
+    metadatas: list[_IndexMetadata] = []
     for index, chunk in enumerate(rows):
+        if not isinstance(chunk, Chunk):
+            raise ValueError(f"chunk {index}: expected Chunk, got {type(chunk).__name__}")
         chunk_id = chunk.chunk_id
         label = f"chunk {index} ({chunk_id!r})"
 
@@ -55,22 +68,10 @@ def validate_chunks(chunks: Sequence[Chunk]) -> None:
 
         if not isinstance(chunk.text, str) or not chunk.text.strip():
             raise ValueError(f"{label}: text must not be blank")
-        if chunk.status not in _ALLOWED_STATUSES:
-            raise ValueError(
-                f"{label}: status must be one of active, archived, superseded; got {chunk.status!r}"
-            )
         if chunk.published_date is not None:
             _validate_published_date(chunk.published_date, f"{label} published_date")
-
-        metadata = chunk.metadata
-        if metadata is None:
-            continue
-        if not isinstance(metadata, Mapping):
-            raise ValueError(f"{label}: metadata must be a mapping")
-        metadata_date = metadata.get("published_date")
-        if metadata_date is not None:
-            _validate_published_date(metadata_date, f"{label} metadata published_date")
-        _validate_effective_year(metadata.get("effective_year"), label)
+        metadatas.append(_to_chroma_metadata(chunk, label))
+    return metadatas
 
 
 def _validate_published_date(value: Any, label: str) -> None:
@@ -86,71 +87,94 @@ def _validate_published_date(value: Any, label: str) -> None:
         raise ValueError(f"{label} must be an ISO date in YYYY-MM-DD form: {value!r}")
 
 
-def _validate_effective_year(value: Any, label: str) -> None:
+def _validated_effective_year(value: object, label: str) -> int | None:
     if value is None:
-        return
-    if isinstance(value, bool):
-        raise ValueError(f"{label}: effective_year must be an integer year 1900-2099; got {value!r}")
-    if isinstance(value, int):
+        return None
+    year = 0
+    if isinstance(value, int) and not isinstance(value, bool):
         year = value
     elif isinstance(value, str) and _DIGITS_RE.match(value.strip()):
-        year = int(value.strip())
-    else:
-        raise ValueError(f"{label}: effective_year must be an integer year 1900-2099; got {value!r}")
+        digits = value.strip().lstrip("0")
+        if len(digits) == 4:
+            year = int(digits)
     if not _MIN_YEAR <= year <= _MAX_YEAR:
-        raise ValueError(f"{label}: effective_year must be between 1900 and 2099; got {value!r}")
+        raise ValueError(f"{label}: effective_year must be an integer year 1900-2099; got {value!r}")
+    return year
 
 
-def _metadata_value(value: Any) -> Any:
-    """Convert a metadata value into something Chroma accepts."""
-    if isinstance(value, (str, bool, int, float)):
+def _json_metadata(value: object, label: str, containers: set[int]) -> _JsonValue:
+    """Validate and convert metadata to JSON-compatible values recursively."""
+    if isinstance(value, float) and not isfinite(value):
+        raise ValueError(f"{label} must be finite: {value!r}")
+    if value is None or isinstance(value, (str, bool, int, float)):
         return value
-    if isinstance(value, Mapping):
-        return json.dumps(dict(value), ensure_ascii=False, sort_keys=True, default=str)
-    if isinstance(value, (list, tuple)):
-        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-    if isinstance(value, (set, frozenset)):
-        return json.dumps(sorted(value, key=str), ensure_ascii=False, sort_keys=True, default=str)
-    return str(value)
+    if not isinstance(value, (Mapping, list, tuple, set, frozenset)):
+        raise ValueError(f"{label}: unsupported metadata type {type(value).__name__}")
+
+    identity = id(value)
+    if identity in containers:
+        raise ValueError(f"{label}: circular metadata")
+    containers.add(identity)
+    try:
+        if isinstance(value, Mapping):
+            result: dict[str, _JsonValue] = {}
+            for key, item in value.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError(f"{label}: metadata keys must be non-empty strings: {key!r}")
+                result[key] = _json_metadata(item, f"{label}.{key}", containers)
+            return result
+        items = [_json_metadata(item, f"{label}[{i}]", containers) for i, item in enumerate(value)]
+        if isinstance(value, (set, frozenset)):
+            items.sort(key=lambda item: (str(item), _serialize_metadata(item)))
+        return items
+    finally:
+        containers.remove(identity)
 
 
-def _normalize_effective_year(value: Any) -> Any:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and _DIGITS_RE.match(value.strip()):
-        return int(value.strip())
-    return _metadata_value(value)
+def _serialize_metadata(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
 
 
-def _to_chroma_metadata(chunk: Chunk) -> dict[str, Any]:
-    metadata: dict[str, Any] = {}
-    source = chunk.metadata if isinstance(chunk.metadata, Mapping) else {}
-    for key, value in source.items():
-        if value is None:
-            continue
-        if key == "effective_year":
-            metadata[key] = _normalize_effective_year(value)
-        else:
-            metadata[key] = _metadata_value(value)
-    if chunk.status is not None:
-        metadata["status"] = chunk.status
+def _to_chroma_metadata(chunk: Chunk, label: str) -> _IndexMetadata:
+    source = chunk.metadata if chunk.metadata is not None else {}
+    if not isinstance(source, Mapping):
+        raise ValueError(f"{label}: metadata must be a mapping")
+
+    raw_status = chunk.status
+    if not isinstance(raw_status, str):
+        raise ValueError(f"{label}: status must be a string; got {raw_status!r}")
+    status = chunk_status(chunk)
+    nested_status = source.get("status")
+    if raw_status.strip().lower() in ("", "active") and nested_status is not None:
+        if not isinstance(nested_status, str) or status not in SOURCE_STATUSES:
+            raise ValueError(f"{label}: invalid metadata status {nested_status!r}")
+    elif status not in SOURCE_STATUSES:
+        raise ValueError(f"{label}: status must be one of {SOURCE_STATUSES}; got {raw_status!r}")
+
+    metadata_date = source.get("published_date")
+    if metadata_date is not None:
+        _validate_published_date(metadata_date, f"{label} metadata published_date")
+    year = _validated_effective_year(source.get("effective_year"), label)
+
+    values = _json_metadata(source, f"{label} metadata", set())
+    assert isinstance(values, dict)  # The source is a mapping.
+    metadata: _IndexMetadata = {}
+    for key, value in values.items():
+        if value is not None:
+            metadata[key] = _serialize_metadata(value) if isinstance(value, (dict, list)) else value
+    if year is not None:
+        metadata["effective_year"] = year
+    metadata["status"] = status
     if chunk.published_date is not None:
         metadata["published_date"] = chunk.published_date
     return metadata
 
 
-def to_index_records(chunks: Sequence[Chunk]) -> tuple[list[str], list[str], list[dict[str, Any]]]:
-    """Return Chroma-ready ``(ids, documents, metadatas)`` in chunk order."""
-    ids: list[str] = []
-    documents: list[str] = []
-    metadatas: list[dict[str, Any]] = []
-    for chunk in chunks:
-        ids.append(chunk.chunk_id)
-        documents.append(chunk.text)
-        metadatas.append(_to_chroma_metadata(chunk))
-    return ids, documents, metadatas
+def to_index_records(chunks: Iterable[Chunk]) -> _IndexRecords:
+    """Validate chunks and return Chroma-ready records in input order."""
+    rows = _chunk_rows(chunks)
+    metadatas = _validated_metadatas(rows)
+    return [chunk.chunk_id for chunk in rows], [chunk.text for chunk in rows], metadatas
 
 
 def load_index_chunks(
@@ -159,7 +183,9 @@ def load_index_chunks(
     """Load validated chunks through the chunking module."""
     from data_pipeline import chunking
 
-    return chunking.load_chunks(Path(path), config=chunking_config)
+    rows = chunking.load_chunks(Path(path), config=chunking_config)
+    _validated_metadatas(rows)
+    return rows
 
 
 def _validated_embeddings(vectors: Any, expected: int) -> list[list[float]]:
@@ -212,7 +238,7 @@ def _is_missing_collection_error(exc: BaseException, chromadb: Any) -> bool:
 
 
 def build_index(
-    chunks: Sequence[Chunk],
+    chunks: Iterable[Chunk],
     embed_documents: Callable[[Sequence[str]], Sequence[Sequence[float]]],
     *,
     path: Path = DEFAULT_INDEX_PATH,
@@ -222,7 +248,6 @@ def build_index(
     """Replace a Chroma collection with ``chunks`` and caller-supplied embeddings."""
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
         raise ValueError("batch_size must be a positive integer")
-    validate_chunks(chunks)
     ids, documents, metadatas = to_index_records(chunks)
 
     embeddings: list[list[float]] = []

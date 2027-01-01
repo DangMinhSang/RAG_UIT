@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from shared.schema import Chunk
+from shared.schema import SOURCE_STATUSES, Chunk, normalize_status
 
 DEFAULT_CHUNK_SIZE = 800
 DEFAULT_CHUNK_OVERLAP = 100
 DEFAULT_MIN_CHUNK_CHARS = 40
 
 _CORE_FIELDS = frozenset({"chunk_id", "text", "status", "published_date", "metadata"})
+_NONSPACE = re.compile(r"\S")
 
 
 def _is_int(value: object) -> bool:
@@ -38,8 +40,8 @@ class ChunkingConfig:
 
 
 def load_jsonl_records(path: Path) -> list[dict[str, Any]]:
-    """Load a UTF-8 JSONL file into a list of JSON objects, skipping blank lines."""
-    text = Path(path).read_text(encoding="utf-8")
+    """Load UTF-8 JSON objects, accepting an optional BOM and skipping blank lines."""
+    text = Path(path).read_text(encoding="utf-8-sig")
     records: list[dict[str, Any]] = []
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         if not raw_line.strip():
@@ -54,10 +56,17 @@ def load_jsonl_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _coerce_status(value: object) -> str | None:
-    if isinstance(value, str) and value.strip():
-        return value
-    return None
+def _record_status(primary: object, fallback: object, label: str) -> str:
+    """Mirror shared status precedence; reject a malformed or unknown selected value."""
+    if primary is None or (isinstance(primary, str) and primary.strip().lower() in ("", "active")):
+        value = fallback
+    else:
+        value = primary
+    if value is None or isinstance(value, str):
+        status = normalize_status(value)
+        if status in SOURCE_STATUSES:
+            return status
+    raise ValueError(f"{label}: invalid status {value!r}; expected one of {SOURCE_STATUSES}")
 
 
 def _record_to_chunk(record: Mapping[str, Any], index: int) -> Chunk:
@@ -85,14 +94,8 @@ def _record_to_chunk(record: Mapping[str, Any], index: int) -> Chunk:
         if key not in _CORE_FIELDS:
             metadata[key] = value
 
-    top_status = _coerce_status(record.get("status"))
-    if top_status is not None:
-        status = top_status
-        metadata["status"] = status
-    else:
-        nested_status = _coerce_status(metadata.get("status"))
-        status = nested_status if nested_status is not None else "active"
-        metadata["status"] = status
+    status = _record_status(record.get("status"), metadata.get("status"), f"Record {index} ({chunk_id})")
+    metadata["status"] = status
 
     top_published = record.get("published_date")
     if isinstance(top_published, str) and top_published.strip():
@@ -105,6 +108,8 @@ def _record_to_chunk(record: Mapping[str, Any], index: int) -> Chunk:
             if isinstance(nested_published, str) and nested_published.strip()
             else None
         )
+        if isinstance(nested_published, str) and published_date is None:
+            metadata.pop("published_date")
 
     return Chunk(
         chunk_id=chunk_id,
@@ -116,30 +121,30 @@ def _record_to_chunk(record: Mapping[str, Any], index: int) -> Chunk:
 
 
 def records_to_chunks(records: Sequence[Mapping[str, Any]]) -> list[Chunk]:
-    """Convert JSONL-style records into Chunk objects, preserving record order."""
+    """Preserve record order and canonicalize the selected status, rejecting unknown values."""
     chunks: list[Chunk] = []
     seen: set[str] = set()
     for index, record in enumerate(records):
         chunk = _record_to_chunk(record, index)
         if chunk.chunk_id in seen:
-            raise ValueError(f"Duplicate chunk_id: {chunk.chunk_id}")
+            raise ValueError(f"Duplicate chunk_id in source records: {chunk.chunk_id!r}")
         seen.add(chunk.chunk_id)
         chunks.append(chunk)
     return chunks
 
 
-def _normalize_text(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _find_cut(
     text: str,
     start: int,
     limit: int,
-    min_cut: int,
-    preferred_len: int,
+    anchor: int,
+    min_chars: int,
 ) -> int:
-    """Return an absolute cut position <= limit, preferring natural boundaries."""
+    """Prefer a natural boundary that covers new text and meets the trimmed minimum."""
     window = text[start:limit]
     candidates: list[int] = []
 
@@ -160,73 +165,83 @@ def _find_cut(
             candidates.append(start + i + 1)
             break
 
-    valid = [cut for cut in candidates if min_cut < cut <= limit]
-    if not valid:
-        return limit
-    for cut in valid:
-        if cut - start >= preferred_len:
+    for cut in candidates:
+        if cut > anchor and len(text[start:cut].rstrip()) >= min_chars:
             return cut
-    return max(valid)
+    return limit
+
+
+def _fit_window(text: str, anchor: int, size: int, min_chars: int) -> tuple[int, int] | None:
+    """Find a minimum-sized window covering anchor by relaxing the desired overlap."""
+    earliest = max(0, anchor - size + 1)
+    latest_end = min(anchor + size, len(text))
+    last_text = anchor
+    window: tuple[int, int] | None = None
+    for match in _NONSPACE.finditer(text, earliest, anchor + 1):
+        start = match.start()
+        min_end = start + min_chars - 1
+        if last_text < min_end:
+            end_match = _NONSPACE.search(text, min_end, latest_end)
+            if end_match is None:
+                break
+            last_text = end_match.start()
+        if last_text < start + size:
+            window = start, min(start + size, len(text))
+    return window
 
 
 def split_text(text: str, config: ChunkingConfig) -> list[str]:
-    """Split text into overlapping windows of at most config.chunk_size characters."""
+    """Split normalized text, adjusting overlap when needed to avoid short chunks."""
     if not isinstance(config, ChunkingConfig):
         raise ValueError("config must be a ChunkingConfig")
     if not isinstance(text, str):
         raise ValueError("text must be a string")
 
-    normalized = _normalize_text(text)
+    normalized = _normalize_newlines(text).strip()
     if not normalized:
         return []
-    n = len(normalized)
+    return _split_normalized_text(normalized, config)
+
+
+def _split_normalized_text(text: str, config: ChunkingConfig) -> list[str]:
+    n = len(text)
     size = config.chunk_size
     overlap = config.chunk_overlap
     min_chars = config.min_chunk_chars
     if n <= size:
-        return [normalized]
+        return [text]
 
-    spans: list[tuple[int, int]] = []
-    start = 0
-    while start < n:
+    # Reserve a tail that still meets the minimum after its leading whitespace is trimmed.
+    tail_start = n - min_chars
+    while text[tail_start].isspace():
+        tail_start -= 1
+    tail_cut = tail_start + overlap
+
+    parts: list[str] = []
+    covered_until = 0
+    while (next_text := _NONSPACE.search(text, covered_until)) is not None:
+        anchor = next_text.start()
+        start = max(0, covered_until - overlap)
+        # Preserve the requested overlap if its window reaches new non-whitespace text.
+        first_text = _NONSPACE.search(text, start, anchor + 1)
+        assert first_text is not None  # At least anchor is non-whitespace.
+        start = first_text.start()
         limit = min(start + size, n)
+        if limit <= anchor or len(text[start:limit].rstrip()) < min_chars:
+            # A short tail or whitespace gap can require more or less overlap.
+            window = _fit_window(text, anchor, size, min_chars)
+            start, limit = window if window is not None else (anchor, min(anchor + size, n))
+        boundary_anchor = max(anchor, start + overlap)
         if limit == n:
             cut = n
         else:
-            cut = _find_cut(
-                normalized, start, limit, start + overlap, max(min_chars, overlap + 1)
-            )
-            max_cut_for_tail = n + overlap - min_chars
-            if cut > max_cut_for_tail and max_cut_for_tail > start + overlap:
-                cut = _find_cut(
-                    normalized,
-                    start,
-                    max_cut_for_tail,
-                    start + overlap,
-                    max(min_chars, overlap + 1),
-                )
+            if boundary_anchor < tail_cut < limit and len(text[start:tail_cut].rstrip()) >= min_chars:
+                limit = tail_cut
+            cut = _find_cut(text, start, limit, boundary_anchor, min_chars)
+        parts.append(text[start:cut].rstrip())
+        covered_until = cut
 
-        span = (start, cut)
-        if normalized[span[0]:span[1]].strip():
-            spans.append(span)
-        if cut >= n:
-            break
-        next_start = cut - overlap
-        if next_start <= start:
-            next_start = cut
-        start = next_start
-
-    # Avoid a tiny tail chunk by merging it into the previous span when it fits.
-    while len(spans) > 1:
-        tail_start, tail_end = spans[-1]
-        prev_start = spans[-2][0]
-        if len(normalized[tail_start:tail_end].strip()) >= min_chars:
-            break
-        if n - prev_start <= size:
-            spans[-2:] = [(prev_start, n)]
-        break
-
-    return [normalized[s:e].strip() for s, e in spans]
+    return parts
 
 
 def split_chunk(chunk: Chunk, config: ChunkingConfig) -> list[Chunk]:
@@ -240,28 +255,35 @@ def split_chunk(chunk: Chunk, config: ChunkingConfig) -> list[Chunk]:
     if not isinstance(chunk.text, str) or not chunk.text.strip():
         raise ValueError(f"Chunk {chunk.chunk_id} has blank text")
 
-    if len(chunk.text.strip()) <= config.chunk_size:
-        return [chunk]
+    if not isinstance(chunk.metadata, Mapping):
+        raise ValueError(f"Chunk {chunk.chunk_id}: metadata must be a mapping")
+    status = _record_status(chunk.status, chunk.metadata.get("status"), f"Chunk {chunk.chunk_id}")
+    metadata = dict(chunk.metadata)
+    if "status" in metadata:
+        metadata["status"] = status
+    nested_date = metadata.get("published_date")
+    if isinstance(nested_date, str) and not nested_date.strip():
+        metadata.pop("published_date")
 
-    parts = split_text(chunk.text, config)
-    if len(parts) <= 1:
-        return [chunk]
+    text = _normalize_newlines(chunk.text)
+    if len(text) > config.chunk_size:
+        text = text.strip()
+    if len(text) <= config.chunk_size:
+        if text == chunk.text and status == chunk.status and metadata == chunk.metadata:
+            return [chunk]
+        return [replace(chunk, text=text, status=status, metadata=metadata)]
 
-    results: list[Chunk] = []
-    for index, part in enumerate(parts, start=1):
-        metadata = dict(chunk.metadata)
-        metadata["parent_chunk_id"] = chunk.chunk_id
-        metadata["part_index"] = index
-        results.append(
-            Chunk(
-                chunk_id=f"{chunk.chunk_id}#part-{index:03d}",
-                text=part,
-                status=chunk.status,
-                published_date=chunk.published_date,
-                metadata=metadata,
-            )
+    parts = _split_normalized_text(text, config)
+    return [
+        replace(
+            chunk,
+            chunk_id=f"{chunk.chunk_id}#part-{index:03d}",
+            text=part,
+            status=status,
+            metadata={**metadata, "parent_chunk_id": chunk.chunk_id, "part_index": index},
         )
-    return results
+        for index, part in enumerate(parts, start=1)
+    ]
 
 
 def load_chunks(path: Path, *, config: ChunkingConfig | None = None) -> list[Chunk]:
@@ -270,6 +292,11 @@ def load_chunks(path: Path, *, config: ChunkingConfig | None = None) -> list[Chu
     if config is None:
         return chunks
     result: list[Chunk] = []
+    seen: set[str] = set()
     for chunk in chunks:
-        result.extend(split_chunk(chunk, config))
+        for part in split_chunk(chunk, config):
+            if part.chunk_id in seen:
+                raise ValueError(f"Chunk ID collision after splitting: {part.chunk_id!r}")
+            seen.add(part.chunk_id)
+            result.append(part)
     return result

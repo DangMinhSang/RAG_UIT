@@ -96,6 +96,12 @@ class LoadJsonlTests(unittest.TestCase):
             records = load_jsonl_records(path)
         self.assertEqual(records[0]["text"], "Học phí năm học 2025–2026")
 
+    def test_utf8_bom_is_accepted(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bom.jsonl"
+            path.write_text('{"chunk_id": "v", "text": "Học phí"}\n', encoding="utf-8-sig")
+            self.assertEqual(load_jsonl_records(path), [{"chunk_id": "v", "text": "Học phí"}])
+
     def test_malformed_json_reports_line_number(self):
         with TemporaryDirectory() as tmp:
             path = write_jsonl(Path(tmp) / "bad.jsonl", ['{"a": 1}', "", "{not json"])
@@ -163,7 +169,7 @@ class RecordsToChunksTests(unittest.TestCase):
                 {
                     "chunk_id": "c3",
                     "text": "T",
-                    "status": "active",
+                    "status": "archived",
                     "published_date": "2023-03-04",
                     "metadata": {"status": "superseded", "published_date": "2000-01-01"},
                     "faculty": "CNTT",
@@ -171,9 +177,9 @@ class RecordsToChunksTests(unittest.TestCase):
             ]
         )
         chunk = chunks[0]
-        self.assertEqual(chunk.status, "active")
+        self.assertEqual(chunk.status, "archived")
         self.assertEqual(chunk.published_date, "2023-03-04")
-        self.assertEqual(chunk.metadata["status"], "active")
+        self.assertEqual(chunk.metadata["status"], "archived")
         self.assertEqual(chunk.metadata["published_date"], "2023-03-04")
         self.assertEqual(chunk.metadata["faculty"], "CNTT")
 
@@ -193,12 +199,36 @@ class RecordsToChunksTests(unittest.TestCase):
                 self.assertIsNone(chunk.published_date)
                 self.assertNotIn("published_date", chunk.metadata)
 
-    def test_metadata_status_kept_when_top_level_status_missing(self):
-        chunk = records_to_chunks(
-            [{"chunk_id": "e", "text": "T", "metadata": {"status": "draft"}}]
-        )[0]
-        self.assertEqual(chunk.status, "draft")
-        self.assertEqual(chunk.metadata["status"], "draft")
+    def test_legacy_status_normalized_at_either_level(self):
+        for fields in ({"status": "current", "metadata": {"status": "archived"}},
+                       {"metadata": {"status": " Current "}}):
+            with self.subTest(fields=fields):
+                chunk = records_to_chunks([{"chunk_id": "e", "text": "T", **fields}])[0]
+                self.assertEqual(chunk.status, "active")
+                self.assertEqual(chunk.metadata["status"], "active")
+
+    def test_default_active_does_not_override_nested_superseded(self):
+        chunk = records_to_chunks([
+            {"chunk_id": "e", "text": "T", "status": "active", "metadata": {"status": "superseded"}}
+        ])[0]
+        self.assertEqual(chunk.status, "superseded")
+        self.assertEqual(chunk.metadata["status"], "superseded")
+
+    def test_invalid_status_rejected_at_either_level(self):
+        for bad in ("draft", 123):
+            for fields in ({"status": bad}, {"metadata": {"status": bad}}):
+                with self.subTest(fields=fields):
+                    with self.assertRaisesRegex(ValueError, "status"):
+                        records_to_chunks([{"chunk_id": "e", "text": "T", **fields}])
+
+    def test_blank_nested_date_does_not_leak(self):
+        for blank in ("", " \t"):
+            with self.subTest(blank=blank):
+                chunk = records_to_chunks([
+                    {"chunk_id": "e", "text": "T", "metadata": {"published_date": blank}}
+                ])[0]
+                self.assertIsNone(chunk.published_date)
+                self.assertIsNone(chunk.metadata.get("published_date"))
 
     def test_preserves_order(self):
         chunks = records_to_chunks(
@@ -310,7 +340,33 @@ class SplitTextTests(unittest.TestCase):
         parts = split_text(text, config)
         self.assertTrue(all(len(part) >= config.min_chunk_chars for part in parts))
         self.assertTrue(all(len(part) <= config.chunk_size for part in parts))
+        self.assertEqual("".join(parts), text)
         assert_full_coverage(self, parts, text)
+
+    def test_newline_boundary_does_not_make_tiny_chunks(self):
+        config = ChunkingConfig(chunk_size=10, chunk_overlap=1, min_chunk_chars=5)
+        text = "a\nbcdefghijklmnop"
+        parts = split_text(text, config)
+        self.assertTrue(all(5 <= len(part) <= 10 for part in parts), parts)
+        assert_full_coverage(self, parts, text)
+
+    def test_tail_cut_accounts_for_whitespace_that_will_be_trimmed(self):
+        config = ChunkingConfig(chunk_size=14, chunk_overlap=0, min_chunk_chars=8)
+        text = "abcdefghij   klmnopq"
+        parts = split_text(text, config)
+        self.assertTrue(all(8 <= len(part) <= 14 for part in parts), parts)
+        assert_full_coverage(self, parts, text)
+
+    def test_short_tail_can_borrow_context_if_needed(self):
+        config = ChunkingConfig(chunk_size=10, chunk_overlap=0, min_chunk_chars=8)
+        text = "abcdefghijkl"
+        parts = split_text(text, config)
+        self.assertTrue(all(8 <= len(part) <= 10 for part in parts), parts)
+        assert_full_coverage(self, parts, text)
+
+    def test_isolated_text_is_not_lost_when_minimum_is_impossible(self):
+        config = ChunkingConfig(chunk_size=8, chunk_overlap=2, min_chunk_chars=5)
+        self.assertEqual(split_text("a" + "\n" * 16 + "b", config), ["a", "b"])
 
     def test_tail_merged_when_it_fits(self):
         config = ChunkingConfig(chunk_size=60, chunk_overlap=0, min_chunk_chars=20)
@@ -377,10 +433,25 @@ class SplitChunkTests(unittest.TestCase):
             self.assertNotIn("part_index", chunk.metadata)
         assert_full_coverage(self, [p.text for p in parts], text)
 
-    def test_text_exceeds_size_but_whitespace_stripped(self):
+    def test_text_exceeds_size_but_whitespace_strips_to_fit(self):
         config = ChunkingConfig(chunk_size=10, chunk_overlap=2, min_chunk_chars=1)
-        chunk = Chunk("x", "   abcdefghij   ")
-        self.assertEqual(split_chunk(chunk, config), [chunk])
+        self.assertEqual(split_chunk(Chunk("x", "   abcdefghij   "), config),
+                         [Chunk("x", "abcdefghij")])
+
+    def test_crlf_and_cr_normalized_before_deciding_whether_to_split(self):
+        config = ChunkingConfig(chunk_size=8, chunk_overlap=1, min_chunk_chars=4)
+        chunk = Chunk("x", "ab\r\ncd\ref")
+        self.assertEqual(split_chunk(chunk, config), [Chunk("x", "ab\ncd\nef")])
+
+    def test_legacy_status_normalized_for_short_and_long_chunks(self):
+        config = ChunkingConfig(chunk_size=8, chunk_overlap=1, min_chunk_chars=4)
+        for text in ("short", "abcdefghijkl"):
+            with self.subTest(text=text):
+                chunk = Chunk("x", text, "current", metadata={"status": "current"})
+                parts = split_chunk(chunk, config)
+                self.assertEqual({part.status for part in parts}, {"active"})
+                self.assertEqual({part.metadata["status"] for part in parts}, {"active"})
+                self.assertEqual(chunk.metadata["status"], "current")
 
     def test_invalid_chunk_rejected(self):
         config = ChunkingConfig(chunk_size=10, chunk_overlap=0, min_chunk_chars=1)
@@ -435,6 +506,17 @@ class LoadChunksTests(unittest.TestCase):
             self.assertEqual(part.published_date, None)
             self.assertEqual(part.status, "superseded")
             self.assertEqual(part.metadata["source_url"], "https://uit.edu.vn/n")
+
+    def test_generated_id_collision_rejected_in_either_record_order(self):
+        config = ChunkingConfig(chunk_size=8, chunk_overlap=1, min_chunk_chars=4)
+        lines = ['{"chunk_id": "doc", "text": "abcdefghijkl"}',
+                 '{"chunk_id": "doc#part-001", "text": "short"}']
+        with TemporaryDirectory() as tmp:
+            for records in (lines, lines[::-1]):
+                with self.subTest(records=records):
+                    path = write_jsonl(Path(tmp) / "collision.jsonl", records)
+                    with self.assertRaisesRegex(ValueError, r"(?i)collision.*doc#part-001"):
+                        load_chunks(path, config=config)
 
     def test_mock_file_if_present(self):
         data_dir = Path(__file__).resolve().parent.parent / "data"

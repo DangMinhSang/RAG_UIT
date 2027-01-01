@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import types
@@ -57,10 +58,16 @@ class ValidationTests(unittest.TestCase):
                     module.validate_chunks([chunk("a", text=bad)])
 
     def test_status_must_be_indexable(self):
-        for bad in ("current", "unknown", "", None, "ACTIVE"):
+        for bad in ("unknown", None, []):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(ValueError, "status"):
                     module.validate_chunks([chunk("a", status=bad)])
+
+    def test_invalid_selected_metadata_status_rejected(self):
+        for value in ("draft", 123):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, r"metadata status.*" + str(value)):
+                    module.validate_chunks([chunk("a", metadata={"status": value})])
 
     def test_published_date_must_be_strict_iso_date(self):
         for bad in ("2026-1-1", "01-01-2026", "2026/01/01", "2026-02-30", "2026-13-01",
@@ -82,6 +89,32 @@ class ValidationTests(unittest.TestCase):
     def test_effective_year_accepts_int_and_digit_string(self):
         module.validate_chunks([chunk("a", metadata={"effective_year": 1900})])
         module.validate_chunks([chunk("a", metadata={"effective_year": "2099"})])
+
+    def test_validation_rejects_non_chunk_elements(self):
+        for bad in (None, {"chunk_id": "bad", "text": "text"}, object()):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, r"chunk 1.*Chunk"):
+                    module.validate_chunks(iter([chunk("a"), bad]))
+
+    def test_non_finite_metadata_rejected_at_any_depth(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            for metadata in ({"score": value}, {"nested": [{"score": value}]}):
+                with self.subTest(metadata=metadata):
+                    with self.assertRaisesRegex(ValueError, r"metadata.*score.*finite"):
+                        module.validate_chunks([chunk(metadata=metadata)])
+
+    def test_invalid_metadata_keys_and_values_rejected(self):
+        for metadata in ({1: "bad"}, {" ": "bad"}, {"nested": {1: "bad"}},
+                         {"nested": [object()]}):
+            with self.subTest(metadata=metadata):
+                with self.assertRaisesRegex(ValueError, "metadata"):
+                    module.validate_chunks([chunk(metadata=metadata)])
+
+    def test_circular_metadata_rejected(self):
+        metadata = {}
+        metadata["self"] = metadata
+        with self.assertRaisesRegex(ValueError, r"metadata.*circular"):
+            module.validate_chunks([chunk(metadata=metadata)])
 
     def test_metadata_must_be_mapping(self):
         with self.assertRaisesRegex(ValueError, "metadata"):
@@ -128,11 +161,30 @@ class RecordTests(unittest.TestCase):
 
     def test_top_level_status_and_date_override_metadata(self):
         _, _, metadatas = module.to_index_records([
-            chunk("a", "text", "active", "2026-01-02",
+            chunk("a", "text", "archived", "2026-01-02",
                   {"status": "superseded", "published_date": "2020-01-01"})
         ])
-        self.assertEqual(metadatas[0]["status"], "active")
+        self.assertEqual(metadatas[0]["status"], "archived")
         self.assertEqual(metadatas[0]["published_date"], "2026-01-02")
+
+    def test_default_or_blank_status_does_not_override_nested_superseded(self):
+        for status in ("active", " "):
+            with self.subTest(status=status):
+                _, _, metadatas = module.to_index_records([
+                    chunk("a", status=status, metadata={"status": "superseded"})
+                ])
+                self.assertEqual(metadatas, [{"status": "superseded"}])
+
+    def test_legacy_status_serializes_as_active(self):
+        chunks = [chunk("a", status="current", metadata={"status": "archived"})]
+        module.validate_chunks(chunks)
+        _, _, metadatas = module.to_index_records(chunks)
+        self.assertEqual(metadatas, [{"status": "active"}])
+        self.assertEqual(chunks[0].status, "current")
+
+    def test_conversion_rejects_non_chunk_elements(self):
+        with self.assertRaisesRegex(ValueError, r"chunk 1.*Chunk"):
+            module.to_index_records([chunk("a"), "bad"])
 
     def test_extra_top_level_fields_not_leaked(self):
         _, _, metadatas = module.to_index_records([chunk("a", "text")])
@@ -268,11 +320,33 @@ class BuildIndexTests(unittest.TestCase):
                 module.build_index([], lambda texts: [])
         chroma.PersistentClient.assert_not_called()
 
-    def test_validation_failure_does_not_touch_chroma(self):
-        chroma, client, _ = fake_chroma()
+    def test_generator_is_indexed_in_order(self):
+        chroma, _, collection = fake_chroma()
+        rows = (chunk(cid, text) for cid, text in [("b", "Beta"), ("a", "Alpha")])
+        embed = Mock(return_value=[[0.5], [0.25]])
         with patch.dict(sys.modules, {"chromadb": chroma}):
-            with self.assertRaises(ValueError):
-                module.build_index([chunk("a", status="current")], lambda texts: [[0.5]])
+            self.assertEqual(module.build_index(rows, embed), 2)
+        embed.assert_called_once_with(["Beta", "Alpha"])
+        self.assertEqual(collection.add.call_args.kwargs["ids"], ["b", "a"])
+
+    def test_empty_generator_is_rejected_before_embedding_or_chroma(self):
+        chroma, _, _ = fake_chroma()
+        embed = Mock()
+        with patch.dict(sys.modules, {"chromadb": chroma}):
+            with self.assertRaisesRegex(ValueError, "empty"):
+                module.build_index(iter(()), embed)
+        embed.assert_not_called()
+        chroma.PersistentClient.assert_not_called()
+
+    def test_validation_failure_does_not_touch_embedding_or_chroma(self):
+        chroma, _, _ = fake_chroma()
+        embed = Mock()
+        with patch.dict(sys.modules, {"chromadb": chroma}):
+            for bad in (chunk("b", status="unknown"), chunk("b", metadata={"n": float("nan")}), {}):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        module.build_index(iter([chunk("a"), bad]), embed, batch_size=1)
+        embed.assert_not_called()
         chroma.PersistentClient.assert_not_called()
 
 
@@ -287,6 +361,25 @@ class LoadChunksTests(unittest.TestCase):
                 result = module.load_index_chunks(Path("x.jsonl"), chunking_config="cfg")
         self.assertIs(result, expected)
         load_chunks.assert_called_once_with(Path("x.jsonl"), config="cfg")
+
+    def test_load_index_chunks_rejects_invalid_jsonl_rows(self):
+        base = {"chunk_id": "a", "text": "text"}
+        cases = [
+            ([], "empty"),
+            ([base, base], "Duplicate chunk_id"),
+            ([dict(base, text=" ")], "text"),
+            ([dict(base, status="draft")], "status"),
+            ([dict(base, published_date="2026-02-30")], "published_date"),
+            ([dict(base, metadata={"effective_year": 1899})], "effective_year"),
+            ([dict(base, metadata={"scores": [float("inf")]})], "finite"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "invalid.jsonl"
+            for records, message in cases:
+                with self.subTest(message=message):
+                    path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, message):
+                        module.load_index_chunks(path)
 
     def test_load_mock_chunks_if_file_exists(self):
         path = module.MOCK_CHUNKS_PATH

@@ -5,19 +5,21 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
+from itertools import islice
 from json import JSONDecoder, dumps
 import re
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from app.multi_year import plan_retrieval
-from app.prompting import NO_DATA_TEXT, ContextSource, format_prompt_blocks
+from app.prompting import NO_DATA_TEXT, ContextSource, format_prompt_blocks, split_prompt_messages
 from app.retriever import RetrievalHit
 from shared.config import load_llm_config
 from shared.schema import (
     chunk_effective_year,
     classify_forum_author,
     classify_source_authority,
+    source_url_host,
 )
 
 MAX_SOURCES = 5
@@ -30,10 +32,9 @@ UNKNOWN_SOURCE_NAME = "Không rõ"
 UNKNOWN_SOURCE_TYPE = "unknown"
 
 _SOURCE_TYPE_SUFFIXES = {"pdf", "docx", "doc", "html", "htm", "txt", "pptx", "xlsx"}
-_FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.IGNORECASE | re.DOTALL)
+_FACEBOOK_HOSTS = ("facebook.com", "fb.com")
+_FACEBOOK_SOURCE_TYPES = {"facebook", "facebook_post"}
 _MARKER = re.compile(r"\[([0-9]+)\]")
-_EXPECTED_JSON_KEYS = ("answer", "citations", "has_answer")
-_UNTRUSTED_FORUM_DISPLAY_NAMES = {"thành viên", "khách", "guest", "system"}
 
 
 class LLM(Protocol):
@@ -94,6 +95,7 @@ class _Source:
     text: str
     authority_level: str
     effective_year: int | None
+    text_truncated: bool
     display_author: str | None = None
     author_role: str | None = None
 
@@ -116,39 +118,19 @@ def _valid_date(value: Any) -> str | None:
     return parsed.isoformat() if parsed.isoformat() == value else None
 
 
-def _host(url: str | None) -> str | None:
-    if not isinstance(url, str):
-        return None
-    try:
-        parsed = urlparse(url.strip())
-        if parsed.scheme.lower() not in ("http", "https"):
-            return None
-        host = parsed.hostname
-    except ValueError:
-        return None
-    return host.rstrip(".").lower() if host else None
+def _matches_host(host: str | None, domain: str) -> bool:
+    return host is not None and (host == domain or host.endswith("." + domain))
 
 
-def _is_forum_host(host: str | None) -> bool:
-    return bool(host) and (host == "forum.uit.edu.vn" or host.endswith(".forum.uit.edu.vn"))
-
-
-def _url_path(url: str | None) -> str:
-    if not isinstance(url, str):
-        return ""
-    try:
-        return urlparse(url.strip()).path.lower()
-    except ValueError:
-        return ""
-
-
-def _source_type(metadata: Mapping[str, Any], source_url: str | None, host: str | None) -> str:
-    if _is_forum_host(host):
+def _source_type(metadata: Mapping[str, Any], raw_url: Any, host: str | None) -> str:
+    declared = (_clean(metadata.get("source_type")) or "").lower()
+    if _matches_host(host, "forum.uit.edu.vn") or (raw_url is None and declared == "forum"):
         return "forum"
-    declared = _clean(metadata.get("source_type"))
-    if declared:
-        return declared.lower()
-    path = _url_path(source_url)
+    if any(_matches_host(host, domain) for domain in _FACEBOOK_HOSTS):
+        return declared if declared in _FACEBOOK_SOURCE_TYPES else "facebook"
+    if declared and declared != "forum":
+        return declared
+    path = urlparse(raw_url).path.lower() if host is not None else ""
     leaf = path.rsplit("/", 1)[-1]
     suffix = leaf.rsplit(".", 1)[-1] if "." in leaf else ""
     if suffix in _SOURCE_TYPE_SUFFIXES:
@@ -157,51 +139,52 @@ def _source_type(metadata: Mapping[str, Any], source_url: str | None, host: str 
 
 
 def _forum_author_fields(metadata: Mapping[str, Any]) -> tuple[str, str, str]:
-    raw_name = None
     for key in ("author_name", "author", "username"):
         raw_name = _clean(metadata.get(key))
         if raw_name is not None:
-            break
-    declared_display = _clean(metadata.get("display_author"))
-    if raw_name is None and declared_display is not None:
-        folded = declared_display.casefold()
-        if folded.startswith("sinh viên ("):
-            return declared_display, "sinh_vien", "community"
-        if folded not in _UNTRUSTED_FORUM_DISPLAY_NAMES:
-            raw_name = declared_display
-    if raw_name is None:
-        return declared_display or "Thành viên", "chua_ro", "community"
-    author = classify_forum_author(raw_name)
-    return author["display_author"], author["author_role"], author["authority_level"]
+            author = classify_forum_author(raw_name)
+            return author["display_author"], author["author_role"], author["authority_level"]
+    display = _clean(metadata.get("display_author")) or "Thành viên"
+    folded = display.casefold()
+    student_id = re.fullmatch(r"([0-9]{7,10})|sinh viên \(([0-9]{7,10})\)", folded)
+    if student_id is not None:
+        digits = student_id[1] or student_id[2]
+        return f"Sinh viên ({digits[:4]}****)", "sinh_vien", "community"
+    if re.fullmatch(r"sinh viên \([0-9]{4}\*{4}\)", folded):
+        return display, "sinh_vien", "community"
+    return display, "chua_ro", "community"
 
 
 def _limit(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 def _collect_sources(hits: Sequence[RetrievalHit], max_chars: int) -> list[_Source]:
     sources: list[_Source] = []
+    seen: set[str] = set()
     for hit in hits:
         chunk = hit.chunk
+        if chunk.chunk_id in seen:
+            continue
+        seen.add(chunk.chunk_id)
         text = chunk.text.strip() if isinstance(chunk.text, str) else ""
         if not text:
             continue
         metadata = chunk.metadata if isinstance(chunk.metadata, Mapping) else {}
-        source_url = _clean(metadata.get("source_url"))
-        host = _host(source_url)
-        source_type = _source_type(metadata, source_url, host)
+        raw_url = metadata.get("source_url")
+        host = source_url_host(raw_url)
+        source_type = _source_type(metadata, raw_url, host)
         published_date = _valid_date(chunk.published_date) or _valid_date(
             metadata.get("published_date")
         )
         display_author: str | None = None
         author_role: str | None = None
-        forum_source = _is_forum_host(host) or (host is None and source_type == "forum")
-        if forum_source:
+        if source_type == "forum":
             display_author, author_role, authority_level = _forum_author_fields(metadata)
         else:
             authority_level = classify_source_authority(
                 source_type=source_type,
-                source_url=source_url,
+                source_url=raw_url,
                 source_name=_clean(metadata.get("source_name")),
                 author_name=_clean(metadata.get("author_name")),
                 declared=metadata.get("authority_level"),
@@ -212,11 +195,12 @@ def _collect_sources(hits: Sequence[RetrievalHit], max_chars: int) -> list[_Sour
                 title=_clean(metadata.get("title")) or UNKNOWN_TITLE,
                 source_name=_clean(metadata.get("source_name")) or UNKNOWN_SOURCE_NAME,
                 source_type=source_type,
-                source_url=source_url,
+                source_url=raw_url if host is not None else None,
                 published_date=published_date,
                 text=_limit(text, max_chars),
                 authority_level=authority_level,
                 effective_year=chunk_effective_year(chunk),
+                text_truncated=len(text) > max_chars,
                 display_author=display_author,
                 author_role=author_role,
             )
@@ -227,17 +211,27 @@ def _collect_sources(hits: Sequence[RetrievalHit], max_chars: int) -> list[_Sour
 def _plan_blocks(
     sources: Sequence[_Source], years: Sequence[int], max_hits: int
 ) -> list[tuple[int | None, list[_Source]]]:
-    if years:
-        per_year = min(PER_YEAR_SOURCES, max_hits)
-        blocks: list[tuple[int | None, list[_Source]]] = []
-        matched = False
-        for year in years:
-            matches = [source for source in sources if source.effective_year == year][:per_year]
-            matched = matched or bool(matches)
-            blocks.append((year, matches))
-        if matched:
-            return blocks
-    return [(None, list(sources[:max_hits]))]
+    if not years:
+        return [(None, list(sources[:max_hits]))]
+
+    per_year = min(PER_YEAR_SOURCES, max_hits)
+    matches: dict[int, list[_Source]] = {year: [] for year in years}
+    for source in sources:
+        year = source.effective_year
+        if year is not None and year in matches and len(matches[year]) < per_year:
+            matches[year].append(source)
+
+    # Allocate one hit per year each round, then render in question order.
+    ranked = (
+        (year, items[rank])
+        for rank in range(per_year)
+        for year, items in matches.items()
+        if rank < len(items)
+    )
+    selected: dict[int, list[_Source]] = {}
+    for year, source in islice(ranked, min(max_hits, per_year * len(matches))):
+        selected.setdefault(year, []).append(source)
+    return [(year, selected[year]) for year in years if year in selected]
 
 
 def _reindex_blocks(
@@ -302,29 +296,26 @@ def build_prompt(
 
 
 def _parse_json(raw: str) -> dict[str, Any] | None:
-    text = raw.strip()
-    if not text:
-        return None
-    candidates = [text]
-    fenced = _FENCE.match(text)
-    if fenced:
-        candidates.insert(0, fenced.group(1))
-    for candidate in candidates:
-        decoder = JSONDecoder()
-        position = 0
-        while True:
-            start = candidate.find("{", position)
-            if start == -1:
-                break
-            try:
-                value, end = decoder.raw_decode(candidate, start)
-            except ValueError:
-                position = start + 1
-                continue
-            if isinstance(value, dict) and any(key in value for key in _EXPECTED_JSON_KEYS):
-                return value
-            position = start + 1
-    return None
+    decoder = JSONDecoder()
+    best: dict[str, Any] | None = None
+    best_score = -1
+    # Decode from each opening brace, including objects in fences or prose.
+    for match in re.finditer(r"\{", raw):
+        try:
+            value, _ = decoder.raw_decode(raw, match.start())
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(value, dict):
+            continue
+        answer = value.get("answer")
+        has_answer = value.get("has_answer")
+        valid_answer = isinstance(answer, str) and bool(answer.strip())
+        if has_answer is not False and not (has_answer is True and valid_answer):
+            continue
+        score = 2 * valid_answer + isinstance(value.get("citations"), list)
+        if score > best_score:
+            best, best_score = value, score
+    return best
 
 
 def _coerce_index(value: Any) -> int | None:
@@ -335,7 +326,10 @@ def _coerce_index(value: Any) -> int | None:
     if isinstance(value, str):
         stripped = value.strip()
         if stripped.isascii() and stripped.isdigit():
-            return int(stripped)
+            try:
+                return int(stripped)
+            except ValueError:
+                return None
     return None
 
 
@@ -355,11 +349,11 @@ def _citation_items(raw: Mapping[str, Any]) -> dict[int, Mapping[str, Any]]:
 
 
 def _excerpt(source: _Source, model_excerpt: Any) -> str:
-    text = " ".join(source.text.split())
+    visible_text = source.text.removesuffix("…") if source.text_truncated else source.text
+    text = " ".join(visible_text.split())
     candidate = _clean(model_excerpt)
-    if candidate and candidate in text:
-        return _limit(candidate, EXCERPT_CHARS)
-    return _limit(text, EXCERPT_CHARS)
+    excerpt = candidate if candidate and candidate in text else text
+    return excerpt[:EXCERPT_CHARS].rstrip()
 
 
 def _citation(source: _Source, item: Mapping[str, Any] | None) -> Citation:
@@ -391,8 +385,8 @@ def _grounded(
     marker_indices: list[int] = []
 
     def keep_marker(match: re.Match[str]) -> str:
-        index = int(match.group(1))
-        if index in by_index:
+        index = _coerce_index(match.group(1))
+        if index is not None and index in by_index:
             marker_indices.append(index)
             return match.group(0)
         return ""
@@ -418,23 +412,13 @@ def _grounded(
 def _normalize(
     raw: Mapping[str, Any] | None, sources: Sequence[_Source]
 ) -> GenerationResult:
-    if raw is None:
+    if raw is None or raw.get("has_answer") is not True:
         return GenerationResult(NO_DATA_TEXT, (), False)
     raw_answer = raw.get("answer")
     answer = raw_answer.strip() if isinstance(raw_answer, str) else ""
-    model_items = _citation_items(raw)
-    has_answer = raw.get("has_answer")
-    if has_answer is False:
-        cleaned = _tidy_markers(_MARKER.sub("", answer))
-        return GenerationResult(cleaned or NO_DATA_TEXT, (), False)
     if not answer:
         return GenerationResult(NO_DATA_TEXT, (), False)
-    if not isinstance(has_answer, bool):
-        return GenerationResult(NO_DATA_TEXT, (), False)
-    grounded = _grounded(answer, model_items, sources)
-    if grounded.has_answer:
-        return grounded
-    return GenerationResult(NO_DATA_TEXT, (), False)
+    return _grounded(answer, _citation_items(raw), sources)
 
 
 def default_llm() -> LLM:
@@ -455,7 +439,7 @@ def default_llm() -> LLM:
             headers["Authorization"] = f"Bearer {config.api_key}"
         payload = {
             "model": config.model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": split_prompt_messages(prompt),
             "temperature": config.temperature,
         }
         response = httpx.post(
@@ -483,7 +467,7 @@ def generate(
 ) -> GenerationResult:
     """Generate a grounded answer and validated citations from retrieval hits.
 
-    Without hits or a question, returns the no-answer result without calling the model.
+    Without a question or usable hits for the requested years, skips the model.
     Malformed output, unknown citation indices, out-of-context markers, and ungrounded
     answers normalize to the no-answer result; citation metadata always comes from the
     source chunk, never from the model.
@@ -497,6 +481,8 @@ def generate(
     if not question or not sources:
         return GenerationResult(NO_DATA_TEXT, (), False)
     prompt, prompt_sources = _render_prompt(question, sources, max_hits)
+    if not prompt_sources:
+        return GenerationResult(NO_DATA_TEXT, (), False)
     model = llm if llm is not None else default_llm()
     raw = model(prompt)
     if not isinstance(raw, str):

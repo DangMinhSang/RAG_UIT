@@ -221,6 +221,8 @@ class SystemPromptTests(unittest.TestCase):
 
     def test_year_comparison_table_rule(self):
         self.assertIn("| Tiêu chí | Năm X | Năm Y |", SYSTEM_PROMPT)
+        self.assertIn("thêm cột cho từng năm được hỏi", SYSTEM_PROMPT)
+        self.assertIn("Giữ cột cho năm được hỏi ngay cả khi năm đó không có khối <context> riêng", SYSTEM_PROMPT)
         self.assertIn("Chưa có dữ liệu trong hệ thống", SYSTEM_PROMPT)
         self.assertIn("Không được suy diễn", SYSTEM_PROMPT)
 

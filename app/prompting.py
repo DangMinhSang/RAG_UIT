@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal, TypedDict
 from xml.sax.saxutils import escape
 
 NO_DATA_TEXT = "Hiện tại mình chưa tìm thấy thông tin chính xác về vấn đề này trong nguồn dữ liệu UIT đã cập nhật."
@@ -36,7 +37,9 @@ SYSTEM_PROMPT = (
 
 3. XỬ LÝ CÂU HỎI SO SÁNH GIỮA CÁC NĂM / PHIÊN BẢN:
    - Nếu người dùng hỏi so sánh (ví dụ: năm 2013 vs 2026), trình bày bằng bảng Markdown gồm các cột: | Tiêu chí | Năm X | Năm Y |.
+   - Nếu so sánh hơn hai năm, thêm cột cho từng năm được hỏi.
    - Nếu một bên không có dữ liệu trong <context>, ghi rõ trong ô đó là "Chưa có dữ liệu trong hệ thống". Không được suy diễn hay tự điền theo suy đoán.
+   - Giữ cột cho năm được hỏi ngay cả khi năm đó không có khối <context> riêng.
 
 4. TRÍCH DẪN NGUỒN (CITATION):
    - Gắn số trích dẫn dạng [1], [2]... ngay cuối câu hoặc ý lấy từ nguồn tương ứng trong <context>.
@@ -59,6 +62,19 @@ __JSON_SCHEMA__
     .replace("__NO_DATA_TEXT__", NO_DATA_TEXT)
     .replace("__JSON_SCHEMA__", _JSON_SCHEMA)
 )
+
+
+class PromptMessage(TypedDict):
+    role: Literal["system", "user"]
+    content: str
+
+
+def split_prompt_messages(prompt: str) -> list[PromptMessage]:
+    """Turn a Part 6 prompt into chat messages while retaining plain user prompts."""
+    if prompt.startswith(SYSTEM_PROMPT):
+        body = prompt[len(SYSTEM_PROMPT):].removeprefix("\n\n")
+        return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": body}]
+    return [{"role": "user", "content": prompt}]
 
 
 @dataclass(frozen=True, slots=True)

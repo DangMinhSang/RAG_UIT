@@ -126,6 +126,57 @@ class PromptFormattingTests(unittest.TestCase):
         self.assertIn("authority_level: community", prompt)
         self.assertNotIn("authority_level: high", prompt)
 
+    def test_forum_display_author_alone_does_not_grant_authority(self):
+        cases = [
+            ("TS. Nguyen Van A", "chua_ro"),
+            ("Sinh viên (1952****)", "sinh_vien"),
+        ]
+        for display_author, role in cases:
+            with self.subTest(display_author=display_author):
+                prompt = generator.build_prompt("q", [hit(
+                    "a", source_url="https://forum.uit.edu.vn/threads/1",
+                    display_author=display_author, authority_level="medium_high",
+                )])
+                self.assertIn("source_type: forum | authority_level: community", prompt)
+                self.assertIn(f"Người bình luận: {display_author} (vai trò: {role})", prompt)
+
+    def test_forum_display_author_masks_student_id_and_requires_full_mask(self):
+        cases = [
+            ("19520001", "Sinh viên (1952****)", "sinh_vien"),
+            ("Sinh viên (19520001)", "Sinh viên (1952****)", "sinh_vien"),
+            ("Sinh viên (không rõ)", "Sinh viên (không rõ)", "chua_ro"),
+        ]
+        for raw, display, role in cases:
+            with self.subTest(raw=raw):
+                body = generator.build_prompt("q", [hit(
+                    "a", source_type="forum", display_author=raw,
+                )])[len(SYSTEM_PROMPT) + 2:]
+                self.assertIn("source_type: forum | authority_level: community", body)
+                self.assertIn(f"Người bình luận: {display} (vai trò: {role})", body)
+                self.assertNotIn("19520001", body)
+
+    def test_forum_raw_author_takes_precedence_over_display_author(self):
+        prompt = generator.build_prompt("q", [hit(
+            "a", source_type="forum", username="19520001", display_author="TS. Spoof",
+        )])
+        self.assertIn("source_type: forum | authority_level: community", prompt)
+        self.assertIn("Người bình luận: Sinh viên (1952****) (vai trò: sinh_vien)", prompt)
+        self.assertNotIn("TS. Spoof", prompt)
+
+    def test_url_host_overrides_spoofed_forum_type(self):
+        cases = [
+            ("https://daa.uit.edu.vn/a.pdf", "pdf", "high"),
+            ("https://forum.uit.edu.vn.example.com/x", "unknown", "low"),
+            ("https://m.facebook.com/UIT/posts/1", "facebook", "medium"),
+        ]
+        for url, source_type, authority in cases:
+            with self.subTest(url=url):
+                prompt = generator.build_prompt("q", [hit(
+                    "a", source_url=url, source_type="forum", author_name="TS. Nguyen Van A",
+                )])
+                self.assertIn(f"source_type: {source_type} | authority_level: {authority}", prompt)
+                self.assertNotIn("Người bình luận", prompt)
+
     def test_system_username_never_trusted(self):
         for raw in ("system", " SYSTEM ", "System"):
             with self.subTest(raw=raw):
@@ -190,6 +241,13 @@ class PromptFormattingTests(unittest.TestCase):
         self.assertIn("[1] Tiêu đề: T", prompt)
         self.assertNotIn("Không rõ tiêu đề", prompt)
 
+    def test_duplicate_chunk_ids_only_use_first_occurrence(self):
+        hits = [hit("a", title="First"), hit("a", title="Duplicate"), hit("b", title="Next")]
+        prompt = generator.build_prompt("q", hits, max_hits=2)
+        self.assertIn("[1] Tiêu đề: First\n", prompt)
+        self.assertIn("[2] Tiêu đề: Next\n", prompt)
+        self.assertNotIn("Duplicate", prompt)
+
     def test_at_most_max_hits_and_text_truncation(self):
         hits = [hit(f"s{i}", text="x" * 50, title=f"T{i}",
                     source_url="https://daa.uit.edu.vn/a.pdf") for i in range(7)]
@@ -197,8 +255,11 @@ class PromptFormattingTests(unittest.TestCase):
         self.assertIn("[5] Tiêu đề: T4", prompt)
         self.assertNotIn("T5", prompt)
         prompt = generator.build_prompt("q", [hit("a", text="y" * 100)], max_source_chars=20)
-        self.assertIn("Nội dung: " + "y" * 20 + "…", prompt)
-        self.assertNotIn("y" * 21, prompt)
+        self.assertIn("Nội dung: " + "y" * 19 + "…\n", prompt)
+        prompt = generator.build_prompt("q", [hit("a", text="xy")], max_source_chars=1)
+        self.assertIn("Nội dung: …\n", prompt)
+        prompt = generator.build_prompt("q", [hit("a", text="xy")], max_source_chars=2)
+        self.assertIn("Nội dung: xy\n", prompt)
 
     def test_invalid_limits_raise(self):
         with self.assertRaises(ValueError):
@@ -226,14 +287,43 @@ class PromptFormattingTests(unittest.TestCase):
         self.assertIn("<context>\nNăm: 2026\n[2] Tiêu đề: Quy chế 2026", prompt)
         self.assertNotIn("Khác", prompt)
 
-    def test_year_blocks_cap_three_per_year_and_missing_year_stays_empty(self):
+    def test_year_blocks_cap_three_per_year_and_omit_missing_year(self):
         hits = [hit(f"a{i}", title=f"A{i}", effective_year=2026,
                     source_url="https://daa.uit.edu.vn/a.pdf") for i in range(5)]
+        hits.append(hit("wrong", title="Wrong year", effective_year=2025))
         prompt = generator.build_prompt("So sánh năm 2013 và 2026", hits)
-        self.assertIn("<context>\nNăm: 2013\n</context>", prompt)
-        self.assertIn("[1] Tiêu đề: A0", prompt)
-        self.assertIn("[3] Tiêu đề: A2", prompt)
-        self.assertNotIn("A3", prompt)
+        body = prompt[len(SYSTEM_PROMPT) + 2:]
+        self.assertEqual(body.count("<context>"), 1)
+        self.assertNotIn("Năm: 2013", body)
+        self.assertIn("Chưa có dữ liệu trong hệ thống", SYSTEM_PROMPT)
+        self.assertIn("[1] Tiêu đề: A0", body)
+        self.assertIn("[3] Tiêu đề: A2", body)
+        self.assertNotIn("A3", body)
+        self.assertNotIn("Wrong year", body)
+
+    def test_year_blocks_share_global_budget_in_question_order(self):
+        hits = [hit(f"{label}{i}", title=f"{label}{i}", effective_year=year)
+                for i in range(4) for label, year in (("A", 2013), ("B", 2026))]
+        prompt = generator.build_prompt("So sánh năm 2026 và 2013", hits, max_hits=5)
+        body = prompt[len(SYSTEM_PROMPT) + 2:]
+        self.assertEqual(
+            [line for line in body.splitlines() if line.startswith(("Năm:", "["))],
+            ["Năm: 2026", "[1] Tiêu đề: B0", "[2] Tiêu đề: B1", "[3] Tiêu đề: B2",
+             "Năm: 2013", "[4] Tiêu đề: A0", "[5] Tiêu đề: A1"],
+        )
+        prompt = generator.build_prompt("So sánh năm 2026 và 2013", hits, max_hits=2)
+        self.assertIn("Năm: 2026\n[1] Tiêu đề: B0\n", prompt)
+        self.assertIn("Năm: 2013\n[2] Tiêu đề: A0\n", prompt)
+        self.assertNotIn("Tiêu đề: B1", prompt)
+        self.assertNotIn("Tiêu đề: A1", prompt)
+
+    def test_no_matching_year_omits_wrong_year_context(self):
+        hits = [hit("wrong", title="Wrong year", effective_year=2025),
+                hit("unknown", title="Unknown year")]
+        prompt = generator.build_prompt("So sánh năm 2013 và 2026", hits)
+        body = prompt[len(SYSTEM_PROMPT) + 2:]
+        self.assertNotIn("Tiêu đề:", body)
+        self.assertNotIn("Năm:", body)
 
     def test_single_year_question_keeps_matching_sources(self):
         hits = [
@@ -261,6 +351,49 @@ class GenerationTests(unittest.TestCase):
         self.assertFalse(generator.generate("  ", [hit("a")], llm=llm).has_answer)
         self.assertFalse(generator.generate("q", [hit("a", "   ")], llm=llm).has_answer)
         self.assertEqual(llm.prompts, [])
+
+    def test_no_matching_year_skips_model(self):
+        hits = [hit("wrong", effective_year=2025), hit("unknown")]
+        llm = FakeLLM('{"answer": "Wrong year [1]", "has_answer": true}')
+        result = generator.generate("Quy chế năm 2026?", hits, llm=llm)
+        self.assertEqual(result, generator.GenerationResult(NO_DATA_TEXT, (), False))
+        self.assertEqual(llm.prompts, [])
+
+    def test_invalid_source_urls_are_not_cited_or_treated_as_forum(self):
+        urls = (
+            "http://[", "https://forum.uit.edu.vn:bad/threads/1",
+            "https://forum.uit.edu.vn:65536/threads/1",
+            "https://forum.uit.edu.vn:pass@forum.uit.edu.vn/threads/1",
+            "https://forum.uit.edu.vn\\\\forum.uit.edu.vn/threads/1",
+            "https://forum.uit.edu.vn/thread path", "https://forum.uit.edu.vn/thr\teads",
+            "https://forum.uit.edu.vn/thread\n", "ftp://forum.uit.edu.vn/threads/1",
+            "https://bad..forum.uit.edu.vn/thread", "", " ",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                llm = FakeLLM('{"answer": "Có [1]", "has_answer": true}')
+                result = generator.generate("q", [hit(
+                    "a", source_url=url, source_type="forum", author_name="TS. Nguyen Van A",
+                )], llm=llm)
+                self.assertIsNone(result.citations[0].source_url)
+                self.assertEqual(result.citations[0].source_type, "unknown")
+                self.assertNotIn("Người bình luận", llm.prompts[0])
+                self.assertIn("source_type: unknown | authority_level: low", llm.prompts[0])
+
+    def test_at_sign_in_path_or_query_keeps_valid_source_url_and_authority(self):
+        cases = [
+            ("https://forum.uit.edu.vn/@author?contact=a@b", "forum", "medium_high"),
+            ("https://daa.uit.edu.vn/@author.pdf?contact=a@b", "pdf", "high"),
+        ]
+        for url, source_type, authority in cases:
+            with self.subTest(url=url):
+                llm = FakeLLM('{"answer": "Có [1]", "has_answer": true}')
+                result = generator.generate("q", [hit(
+                    "a", source_url=url, author_name="TS. Nguyen Van A",
+                )], llm=llm)
+                self.assertEqual(result.citations[0].source_url, url)
+                self.assertEqual(result.citations[0].source_type, source_type)
+                self.assertIn(f"source_type: {source_type} | authority_level: {authority}", llm.prompts[0])
 
     def test_valid_json_normalizes_to_source_metadata(self):
         hits = [
@@ -352,6 +485,23 @@ class GenerationTests(unittest.TestCase):
         self.assertTrue(result.has_answer)
         self.assertEqual(result.citations[0].index, 1)
 
+    def test_json_parser_prefers_complete_valid_object_over_partial_objects(self):
+        for partial in (
+            '{"example": {"citations": []}}',
+            '{"answer": "Partial [1]", "has_answer": true}',
+            '{"answer": 42, "citations": [], "has_answer": true}',
+            '{"answer": "Invalid [1]", "citations": [], "has_answer": "true"}',
+            '{"answer": " ", "citations": [], "has_answer": true}',
+        ):
+            with self.subTest(partial=partial):
+                payload = '{"answer": "Complete [1]", "citations": [], "has_answer": true}'
+                raw = f"Ghi chú {{không phải json}}: {partial}\n```json\n{payload}\n```\nHết."
+                result = generator.generate("q", [hit("a")], llm=FakeLLM(raw))
+                self.assertEqual(result.answer, "Complete [1]")
+
+    def test_json_parser_returns_none_without_usable_answer_object(self):
+        self.assertIsNone(generator._parse_json('{"citations": []} {"answer": 42}'))
+
     def test_fenced_json_is_accepted(self):
         payload = {"answer": "Học phí [1]", "citations": [{"index": 1}], "has_answer": True}
         raw = f"```json\n{json.dumps(payload)}\n```"
@@ -368,6 +518,19 @@ class GenerationTests(unittest.TestCase):
         result = generator.generate("q", [hit("a"), hit("b")], llm=FakeLLM(raw))
         self.assertEqual([citation.index for citation in result.citations], [1])
         self.assertTrue(result.has_answer)
+
+    def test_oversized_citation_index_and_marker_are_ignored(self):
+        huge = "9" * 5000
+        cases = [
+            {"answer": f"Có [1] [{huge}]", "has_answer": True},
+            {"answer": "Có [1]", "has_answer": True,
+             "citations": [{"index": huge}, {"index": 1}]},
+        ]
+        for payload in cases:
+            with self.subTest(field="citations" if "citations" in payload else "answer"):
+                result = generator.generate("q", [hit("a")], llm=FakeLLM(json.dumps(payload)))
+                self.assertEqual(result.answer, "Có [1]")
+                self.assertEqual([citation.index for citation in result.citations], [1])
 
     def test_missing_or_invalid_fields_are_normalized(self):
         result = generator.generate(
@@ -400,7 +563,7 @@ class GenerationTests(unittest.TestCase):
         result = generator.generate("q", [hit("a")], llm=FakeLLM(raw))
         self.assertEqual(
             result.to_dict(),
-            {"answer": "chưa có", "citations": [], "has_answer": False},
+            {"answer": NO_DATA_TEXT, "citations": [], "has_answer": False},
         )
 
     def test_missing_has_answer_requires_valid_grounding(self):
@@ -422,18 +585,33 @@ class GenerationTests(unittest.TestCase):
         self.assertTrue(result.has_answer)
         self.assertEqual(result.citations[0].title, "A")
 
-    def test_excerpt_truncation_and_substring(self):
-        text = "đoạn " * 200
+    def test_excerpt_truncation_preserves_exact_normalized_substring(self):
+        text = "Mở đầu.\n" + "đoạn  trích\n" * 100
+        for candidate, expected_prefix in (
+            ("đoạn\ttrích " * 60, "đoạn trích"),
+            ("đoạn TRÍCH", "Mở đầu."),
+        ):
+            with self.subTest(expected_prefix=expected_prefix):
+                result = generator.generate(
+                    "q", [hit("a", text=text)],
+                    llm=FakeLLM(json.dumps({
+                        "answer": "Học phí [1].",
+                        "citations": [{"index": 1, "excerpt": candidate}],
+                        "has_answer": True,
+                    })),
+                )
+                excerpt = result.citations[0].excerpt
+                self.assertLessEqual(len(excerpt), generator.EXCERPT_CHARS)
+                self.assertTrue(excerpt.startswith(expected_prefix))
+                self.assertIn(excerpt, " ".join(text.split()))
+
+    def test_excerpt_excludes_synthetic_prompt_ellipsis(self):
         result = generator.generate(
-            "q", [hit("a", text=text)],
-            llm=FakeLLM(json.dumps({
-                "answer": "Học phí [1].",
-                "citations": [{"index": 1, "excerpt": "đoạn " * 100}],
-                "has_answer": True,
-            })),
+            "q", [hit("a", text="abcdef")], max_source_chars=4,
+            llm=FakeLLM('{"answer": "Có [1]", "citations": [{"index": 1, "excerpt": "abc…"}], "has_answer": true}'),
         )
-        self.assertLessEqual(len(result.citations[0].excerpt), generator.EXCERPT_CHARS)
-        self.assertTrue(result.citations[0].excerpt.startswith("đoạn"))
+        self.assertTrue(result.citations[0].excerpt)
+        self.assertIn(result.citations[0].excerpt, "abcdef")
 
     def test_default_llm_uses_config_and_does_not_leak_key(self):
         response = type("R", (), {
@@ -449,15 +627,29 @@ class GenerationTests(unittest.TestCase):
         }
         with patch.dict("os.environ", env, clear=True), patch("httpx.post", return_value=response) as post:
             result = generator.generate("q", [hit("a")])
+            generator.default_llm()("standalone question")
         self.assertFalse(result.has_answer)
-        url = post.call_args.args[0]
-        kwargs = post.call_args.kwargs
+        formatted_call, fallback_call = post.call_args_list
+        url = formatted_call.args[0]
+        kwargs = formatted_call.kwargs
         self.assertEqual(url, "https://llm.test/v1/chat/completions")
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer secret")
         self.assertEqual(kwargs["json"]["model"], "m")
         self.assertEqual(kwargs["json"]["temperature"], 0.1)
         self.assertEqual(kwargs["timeout"], 30.0)
-        self.assertNotIn("secret", kwargs["json"]["messages"][0]["content"])
+        self.assertEqual(kwargs["json"]["messages"], [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": (
+                "<context>\n[1] Tiêu đề: Không rõ tiêu đề\n"
+                "    Nguồn: Không rõ (source_type: unknown | authority_level: low | "
+                "effective_year: không rõ | published_date: không rõ)\n"
+                "    Nội dung: text for a\n</context>\n\nCâu hỏi của sinh viên: q"
+            )},
+        ])
+        self.assertNotIn("secret", json.dumps(kwargs["json"]))
+        self.assertEqual(fallback_call.kwargs["json"]["messages"], [
+            {"role": "user", "content": "standalone question"},
+        ])
 
     def test_missing_backend_raises(self):
         with patch.dict("os.environ", {}, clear=True):

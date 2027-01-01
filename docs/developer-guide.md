@@ -18,8 +18,9 @@ The full suite runs offline once dependencies are installed. It does not need mo
 ## Prepare an index
 
 1. Load JSONL with [`load_chunks()`](../data_pipeline/chunking.py). It accepts flat and nested records. Pass a `ChunkingConfig` to split documents into stable chunks; its defaults are 800 characters, 100 characters of overlap, and a minimum chunk length of 40.
-2. Pass the chunks and an `embed_documents` callable to [`build_index()`](../data_pipeline/build_index.py). It validates record metadata, embedding batch sizes, dimensions, and finite values. It does not load an embedding model or call a network service on its own.
-3. Open the finished collection with [`Retriever.from_chroma(embed_query)`](../app/retriever.py). Use the same embedding model for indexing and query search. The default collection is `uit_chunks` under `data/chroma/`. BM25 takes a snapshot at initialization; after replacing the collection offline, create a new retriever.
+2. Pass the chunks and an `embed_documents` callable to [`build_index()`](../data_pipeline/build_index.py). It validates metadata and embedding batches, dimensions, and finite values. It does not load an embedding model or call a network service on its own. **This deletes and recreates the target collection; it is not an atomic replacement.** Build into a separate target or take the existing collection offline first.
+3. Open the finished collection with [`Retriever.from_chroma(embed_query)`](../app/retriever.py). Use the same embedding model for indexing and query search. The default collection is `uit_chunks` under `data/chroma/`. BM25 takes a snapshot at initialization; create a new retriever after rebuilding the collection.
+4. Make `BAAI/bge-reranker-v2-m3` available in the local model cache, or pass a compatible local model directory as `reranker_model`. Weights load on the first rerank, not when the retriever opens.
 
 The [six sample records](../data/mock_chunks.jsonl) are synthetic, including both regulation versions, a Facebook announcement, two forum examples, and a secondary guide. Do not use their values as official guidance or as a training dataset.
 
@@ -65,7 +66,9 @@ Citation URLs must pass HTTP(S) URL validation. Rejected URLs are omitted from c
 
 [`app/prompting.py`](../app/prompting.py) separates policy from evidence. The prompt escapes question text and source fields, groups evidence in `<context>` blocks by year, and numbers sources as `[1]`, `[2]`, and so on. It instructs the LLM to answer in Vietnamese from the supplied context, identify forum guidance as distinct from formal policy, and show both sources when newer information conflicts with an older rule. Comparison tables keep a column for each requested year and use `Chưa có dữ liệu trong hệ thống` when evidence is missing.
 
-[`generate()`](../app/generator.py) validates one JSON object with `answer`, `citations`, and `has_answer`. It accepts a single enclosing code fence and caps model content at 65,536 characters. Citation metadata comes from retrieved chunks. An accepted answer needs nonempty text and at least one valid citation or marker; this checks source references, not whether every claim follows from its source. If no evidence qualifies, generation skips the model. Abstention or malformed model output returns the fixed Vietnamese no-data response.
+[`generate()`](../app/generator.py) parses one JSON object, optionally wrapped in a single code fence, up to 65,536 characters. An accepted answer needs `has_answer: true`, nonempty text, and a valid source reference. Inline markers take precedence over the `citations` list: a valid marker suffices without the list, and an answer whose markers are all invalid is rejected even if the list contains a valid entry. Citation metadata comes from retrieved chunks. These checks validate references, not whether every claim follows from its source.
+
+If no evidence qualifies, generation skips the model. Abstention or malformed model content returns the fixed Vietnamese no-data response. Transport failures and malformed HTTP response envelopes can still raise errors.
 
 ### Configure Qwen
 

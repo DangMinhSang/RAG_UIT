@@ -100,17 +100,29 @@ def normalize_status(value: Any) -> str:
     return _LEGACY_STATUSES.get(cleaned, cleaned)
 
 
-def chunk_status(chunk: Chunk) -> str:
-    """Use a non-default top-level status first (including legacy ``current``).
+def resolve_chunk_status(primary: object, nested: object, *, location: str | None = None) -> str:
+    """Resolve both fields conservatively. Ingestion supplies a safe diagnostic location."""
+    rank = 0
+    for field, value in (("status", primary), ("metadata.status", nested)):
+        if value is None and field == "metadata.status":
+            continue
+        status = normalize_status(value) if isinstance(value, str) else "invalid"
+        if status not in SOURCE_STATUSES:
+            if location is not None:
+                raise ValueError(
+                    f"{location}: {field} must be blank, current, or one of "
+                    f"{SOURCE_STATUSES}; received type {type(value).__name__}"
+                )
+            return "invalid"
+        rank = max(rank, SOURCE_STATUSES.index(status))
+    return SOURCE_STATUSES[rank]
 
-    An empty or default ``active`` top-level status lets metadata supply a
-    different status. Missing or empty metadata status normalizes to ``active``.
-    """
-    raw = chunk.status
-    if isinstance(raw, str) and raw.strip().lower() not in ("", "active"):
-        return normalize_status(raw)
+
+def chunk_status(chunk: Chunk) -> str:
+    """Return the most restrictive status or an ineligible marker for invalid input."""
     metadata = chunk.metadata
-    return normalize_status(metadata.get("status") if isinstance(metadata, Mapping) else None)
+    nested = metadata.get("status") if isinstance(metadata, Mapping) else None
+    return resolve_chunk_status(chunk.status, nested)
 
 
 def chunk_effective_year(chunk: Chunk) -> int | None:

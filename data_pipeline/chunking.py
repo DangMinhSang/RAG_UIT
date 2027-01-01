@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from shared.schema import SOURCE_STATUSES, Chunk, normalize_status
+from shared.schema import Chunk, resolve_chunk_status
 
 DEFAULT_CHUNK_SIZE = 800
 DEFAULT_CHUNK_OVERLAP = 100
@@ -56,19 +56,6 @@ def load_jsonl_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _record_status(primary: object, fallback: object, label: str) -> str:
-    """Mirror shared status precedence; reject a malformed or unknown selected value."""
-    if primary is None or (isinstance(primary, str) and primary.strip().lower() in ("", "active")):
-        value = fallback
-    else:
-        value = primary
-    if value is None or isinstance(value, str):
-        status = normalize_status(value)
-        if status in SOURCE_STATUSES:
-            return status
-    raise ValueError(f"{label}: invalid status {value!r}; expected one of {SOURCE_STATUSES}")
-
-
 def _record_to_chunk(record: Mapping[str, Any], index: int) -> Chunk:
     if not isinstance(record, Mapping):
         raise ValueError(f"Record {index} must be a mapping")
@@ -94,7 +81,12 @@ def _record_to_chunk(record: Mapping[str, Any], index: int) -> Chunk:
         if key not in _CORE_FIELDS:
             metadata[key] = value
 
-    status = _record_status(record.get("status"), metadata.get("status"), f"Record {index} ({chunk_id})")
+    primary_status = record.get("status")
+    status = resolve_chunk_status(
+        "active" if primary_status is None else primary_status,
+        metadata.get("status"),
+        location=f"Record {index}",
+    )
     metadata["status"] = status
 
     top_published = record.get("published_date")
@@ -121,7 +113,7 @@ def _record_to_chunk(record: Mapping[str, Any], index: int) -> Chunk:
 
 
 def records_to_chunks(records: Sequence[Mapping[str, Any]]) -> list[Chunk]:
-    """Preserve record order and canonicalize the selected status, rejecting unknown values."""
+    """Preserve record order and retain the most restrictive valid status."""
     chunks: list[Chunk] = []
     seen: set[str] = set()
     for index, record in enumerate(records):
@@ -257,7 +249,7 @@ def split_chunk(chunk: Chunk, config: ChunkingConfig) -> list[Chunk]:
 
     if not isinstance(chunk.metadata, Mapping):
         raise ValueError(f"Chunk {chunk.chunk_id}: metadata must be a mapping")
-    status = _record_status(chunk.status, chunk.metadata.get("status"), f"Chunk {chunk.chunk_id}")
+    status = resolve_chunk_status(chunk.status, chunk.metadata.get("status"), location="Chunk")
     metadata = dict(chunk.metadata)
     if "status" in metadata:
         metadata["status"] = status

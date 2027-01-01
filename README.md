@@ -41,7 +41,7 @@ Forum roles are inferred from the account name, not verified identities:
 
 Declared authority cannot override host or forum role classification. Citation URLs require HTTP(S), an ASCII authority, and at most 8,192 characters. Rejected URLs are omitted from citations and do not establish official authority. The `high` and `medium` levels assume a curated index: a hostname does not verify that a document is an official regulation or that a Facebook page belongs to UIT.
 
-Chunk status is one of `active`, `archived`, or `superseded`. Legacy `current` maps to `active`. Normal questions retrieve only `active` chunks; year-specific and comparison questions also retrieve `archived` chunks. `superseded` chunks are never retrieved. `effective_year` is read only from metadata in the range 1900–2099 and is never inferred from `published_date`.
+Chunk status is one of `active`, `archived`, or `superseded`. Legacy `current` maps to `active`. If top-level and metadata statuses differ, the more restrictive status wins (`superseded`, then `archived`, then `active`). Normal questions retrieve only `active` chunks; year-specific and comparison questions also retrieve `archived` chunks. `superseded` chunks are never retrieved. `effective_year` is read only from metadata in the range 1900–2099 and is never inferred from `published_date`.
 
 ## Data pipeline
 

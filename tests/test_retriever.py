@@ -94,7 +94,8 @@ class LegacySchemaFallbackTests(unittest.TestCase):
         self.assertEqual(status(chunk("x", metadata={"status": " Archived "})), "archived")
         self.assertEqual(status(chunk("x", status="", metadata={"status": " Current "})), "active")
         self.assertEqual(status(chunk("x", status="superseded", metadata={"status": "active"})), "superseded")
-        self.assertEqual(status(chunk("x", status="current", metadata={"status": "archived"})), "active")
+        self.assertEqual(status(chunk("x", status="current", metadata={"status": "archived"})), "archived")
+        self.assertEqual(status(chunk("x", status="archived", metadata={"status": "superseded"})), "superseded")
 
 
 class RetrieverTests(unittest.TestCase):

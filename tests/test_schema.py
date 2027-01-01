@@ -146,15 +146,20 @@ class ChunkHelperTests(unittest.TestCase):
 
     def test_metadata_status_overrides_default_active(self):
         for metadata_status, expected in ((" Superseded ", "superseded"), ("archived", "archived"),
-                                          ("current", "active"), (" ", "active"), (1, "active")):
+                                          ("current", "active"), (" ", "active"), (1, "invalid")):
             with self.subTest(metadata_status=metadata_status):
                 chunk = Chunk("a", "t", metadata={"status": metadata_status})
                 self.assertEqual(chunk_status(chunk), expected)
 
-    def test_nondefault_top_level_status_takes_precedence(self):
-        for status, expected in (("superseded", "superseded"), ("current", "active")):
-            with self.subTest(status=status):
-                chunk = Chunk("a", "t", status, metadata={"status": "archived"})
+    def test_restrictive_status_wins_in_either_field(self):
+        for status, nested, expected in (
+            ("superseded", "archived", "superseded"),
+            ("archived", " SUPERSeded ", "superseded"),
+            ("current", "archived", "archived"),
+            ("archived", "current", "archived"),
+        ):
+            with self.subTest(status=status, nested=nested):
+                chunk = Chunk("a", "t", status, metadata={"status": nested})
                 self.assertEqual(chunk_status(chunk), expected)
 
     def test_chunk_effective_year(self):

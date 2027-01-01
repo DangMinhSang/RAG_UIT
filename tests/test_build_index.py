@@ -63,11 +63,21 @@ class ValidationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "status"):
                     module.validate_chunks([chunk("a", status=bad)])
 
-    def test_invalid_selected_metadata_status_rejected(self):
-        for value in ("draft", 123):
-            with self.subTest(value=value):
-                with self.assertRaisesRegex(ValueError, r"metadata status.*" + str(value)):
-                    module.validate_chunks([chunk("a", metadata={"status": value})])
+    def test_invalid_status_diagnostics_omit_source_data(self):
+        record_id = "private-record-id"
+        value = "private-status-value"
+        for status, metadata, field in (
+            (value, {}, "status"),
+            ("archived", {"status": value}, "metadata.status"),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError) as caught:
+                    module.validate_chunks([chunk(record_id, status=status, metadata=metadata)])
+                message = str(caught.exception)
+                self.assertIn(f"chunk 0: {field}", message)
+                self.assertIn("str", message)
+                self.assertNotIn(record_id, message)
+                self.assertNotIn(value, message)
 
     def test_published_date_must_be_strict_iso_date(self):
         for bad in ("2026-1-1", "01-01-2026", "2026/01/01", "2026-02-30", "2026-13-01",
@@ -159,12 +169,12 @@ class RecordTests(unittest.TestCase):
         self.assertIs(out["flag"], True)
         self.assertEqual(out["ratio"], 1.5)
 
-    def test_top_level_status_and_date_override_metadata(self):
+    def test_more_restrictive_status_wins_but_top_level_date_takes_precedence(self):
         _, _, metadatas = module.to_index_records([
             chunk("a", "text", "archived", "2026-01-02",
                   {"status": "superseded", "published_date": "2020-01-01"})
         ])
-        self.assertEqual(metadatas[0]["status"], "archived")
+        self.assertEqual(metadatas[0]["status"], "superseded")
         self.assertEqual(metadatas[0]["published_date"], "2026-01-02")
 
     def test_default_or_blank_status_does_not_override_nested_superseded(self):
@@ -176,7 +186,7 @@ class RecordTests(unittest.TestCase):
                 self.assertEqual(metadatas, [{"status": "superseded"}])
 
     def test_legacy_status_serializes_as_active(self):
-        chunks = [chunk("a", status="current", metadata={"status": "archived"})]
+        chunks = [chunk("a", status="current")]
         module.validate_chunks(chunks)
         _, _, metadatas = module.to_index_records(chunks)
         self.assertEqual(metadatas, [{"status": "active"}])

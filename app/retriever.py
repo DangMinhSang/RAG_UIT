@@ -17,13 +17,14 @@ try:
     from shared.schema import chunk_effective_year, chunk_status
 except ImportError:
     def chunk_status(chunk: Chunk) -> str:
-        raw = chunk.status
-        status = raw.strip().lower() if isinstance(raw, str) else ""
-        if status in ("", "active"):
-            metadata = chunk.metadata
-            raw = metadata.get("status") if isinstance(metadata, Mapping) else None
-            status = raw.strip().lower() if isinstance(raw, str) else ""
-        return "active" if status in ("", "current") else status
+        statuses = ("active", "archived", "superseded")
+        metadata = chunk.metadata
+        nested = metadata.get("status", "") if isinstance(metadata, Mapping) else ""
+        values = (chunk.status, "" if nested is None else nested)
+        resolved = [(value.strip().lower() or "active") if isinstance(value, str) else "invalid"
+                    for value in values]
+        resolved = ["active" if status == "current" else status for status in resolved]
+        return max(resolved, key=statuses.index) if all(status in statuses for status in resolved) else "invalid"
 
     def chunk_effective_year(chunk: Chunk) -> int | None:
         metadata = chunk.metadata

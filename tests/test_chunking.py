@@ -163,7 +163,7 @@ class RecordsToChunksTests(unittest.TestCase):
         self.assertEqual(chunk.metadata["published_date"], "2025-09-01")
         self.assertEqual(chunk.metadata["source_url"], "https://uit.edu.vn/b")
 
-    def test_top_level_fields_override_or_fill_metadata(self):
+    def test_restrictive_status_wins_but_top_level_date_takes_precedence(self):
         chunks = records_to_chunks(
             [
                 {
@@ -177,9 +177,9 @@ class RecordsToChunksTests(unittest.TestCase):
             ]
         )
         chunk = chunks[0]
-        self.assertEqual(chunk.status, "archived")
+        self.assertEqual(chunk.status, "superseded")
         self.assertEqual(chunk.published_date, "2023-03-04")
-        self.assertEqual(chunk.metadata["status"], "archived")
+        self.assertEqual(chunk.metadata["status"], "superseded")
         self.assertEqual(chunk.metadata["published_date"], "2023-03-04")
         self.assertEqual(chunk.metadata["faculty"], "CNTT")
 
@@ -200,12 +200,14 @@ class RecordsToChunksTests(unittest.TestCase):
                 self.assertNotIn("published_date", chunk.metadata)
 
     def test_legacy_status_normalized_at_either_level(self):
-        for fields in ({"status": "current", "metadata": {"status": "archived"}},
-                       {"metadata": {"status": " Current "}}):
+        for fields, expected in (
+            ({"status": "current", "metadata": {"status": "archived"}}, "archived"),
+            ({"metadata": {"status": " Current "}}, "active"),
+        ):
             with self.subTest(fields=fields):
                 chunk = records_to_chunks([{"chunk_id": "e", "text": "T", **fields}])[0]
-                self.assertEqual(chunk.status, "active")
-                self.assertEqual(chunk.metadata["status"], "active")
+                self.assertEqual(chunk.status, expected)
+                self.assertEqual(chunk.metadata["status"], expected)
 
     def test_default_active_does_not_override_nested_superseded(self):
         chunk = records_to_chunks([
@@ -214,12 +216,21 @@ class RecordsToChunksTests(unittest.TestCase):
         self.assertEqual(chunk.status, "superseded")
         self.assertEqual(chunk.metadata["status"], "superseded")
 
-    def test_invalid_status_rejected_at_either_level(self):
-        for bad in ("draft", 123):
-            for fields in ({"status": bad}, {"metadata": {"status": bad}}):
-                with self.subTest(fields=fields):
-                    with self.assertRaisesRegex(ValueError, "status"):
-                        records_to_chunks([{"chunk_id": "e", "text": "T", **fields}])
+    def test_invalid_status_diagnostics_omit_source_data(self):
+        record_id = "private-record-id"
+        for bad in ("private-status-value", 123):
+            for field, fields in (
+                ("status", {"status": bad}),
+                ("metadata.status", {"status": "archived", "metadata": {"status": bad}}),
+            ):
+                with self.subTest(field=field, received=type(bad)):
+                    with self.assertRaises(ValueError) as caught:
+                        records_to_chunks([{"chunk_id": record_id, "text": "T", **fields}])
+                    message = str(caught.exception)
+                    self.assertIn(f"Record 0: {field}", message)
+                    self.assertIn(type(bad).__name__, message)
+                    self.assertNotIn(record_id, message)
+                    self.assertNotIn(str(bad), message)
 
     def test_blank_nested_date_does_not_leak(self):
         for blank in ("", " \t"):

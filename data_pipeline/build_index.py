@@ -14,7 +14,7 @@ from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from shared.schema import SOURCE_STATUSES, Chunk, chunk_status
+from shared.schema import Chunk, resolve_chunk_status
 
 if TYPE_CHECKING:
     from data_pipeline.chunking import ChunkingConfig
@@ -70,7 +70,7 @@ def _validated_metadatas(rows: Sequence[Chunk]) -> list[_IndexMetadata]:
             raise ValueError(f"{label}: text must not be blank")
         if chunk.published_date is not None:
             _validate_published_date(chunk.published_date, f"{label} published_date")
-        metadatas.append(_to_chroma_metadata(chunk, label))
+        metadatas.append(_to_chroma_metadata(chunk, label, index))
     return metadatas
 
 
@@ -135,21 +135,12 @@ def _serialize_metadata(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
 
 
-def _to_chroma_metadata(chunk: Chunk, label: str) -> _IndexMetadata:
+def _to_chroma_metadata(chunk: Chunk, label: str, index: int) -> _IndexMetadata:
     source = chunk.metadata if chunk.metadata is not None else {}
     if not isinstance(source, Mapping):
         raise ValueError(f"{label}: metadata must be a mapping")
 
-    raw_status = chunk.status
-    if not isinstance(raw_status, str):
-        raise ValueError(f"{label}: status must be a string; got {raw_status!r}")
-    status = chunk_status(chunk)
-    nested_status = source.get("status")
-    if raw_status.strip().lower() in ("", "active") and nested_status is not None:
-        if not isinstance(nested_status, str) or status not in SOURCE_STATUSES:
-            raise ValueError(f"{label}: invalid metadata status {nested_status!r}")
-    elif status not in SOURCE_STATUSES:
-        raise ValueError(f"{label}: status must be one of {SOURCE_STATUSES}; got {raw_status!r}")
+    status = resolve_chunk_status(chunk.status, source.get("status"), location=f"chunk {index}")
 
     metadata_date = source.get("published_date")
     if metadata_date is not None:

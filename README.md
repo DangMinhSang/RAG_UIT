@@ -32,14 +32,14 @@ Every source is classified into one of five authority levels:
 | `low` | Secondary websites, blogs, and reference guides |
 | `community` | Student or unknown-role accounts on `forum.uit.edu.vn` |
 
-Forum authors are classified from their display name:
+Forum roles are inferred from the account name, not verified identities:
 
-- A 7–10 digit numeric name is treated as a student ID: role `sinh_vien`, authority `community`, and display name masked as `Sinh viên ({first 4 digits}****)`.
-- A name containing letters is treated as a teacher or staff member: role `giang_vien_can_bo`, authority `medium_high`.
-- The username `system` (case-insensitive) is untrusted and mapped to role `chua_ro`, authority `community`.
-- Anything else falls back to role `chua_ro`, authority `community`, and display name `Thành viên` when empty.
+- A name made of 7–10 ASCII digits is treated as a student ID: role `sinh_vien`, authority `community`, display name `Sinh viên ({first 4 digits}****)`.
+- `system`, system-style aliases, and common placeholders such as `Guest` and `Thành viên` are untrusted: role `chua_ro`, authority `community`.
+- Other names containing letters are treated as likely teacher or staff accounts: role `giang_vien_can_bo`, authority `medium_high`.
+- Missing or unrecognized names stay at `community`; the fallback display name for an empty account name is `Thành viên`.
 
-A declared authority value cannot override a lower authority determined from a forum author or host. URL checks reject malformed URLs, userinfo, and non-HTTP schemes.
+Declared authority cannot override host or forum role classification. A malformed or non-HTTP(S) source URL is treated as `low`, not as evidence of an official source. Facebook authority assumes the index is curated to include only official UIT pages; the hostname alone does not verify page ownership.
 
 Chunk status is one of `active`, `archived`, or `superseded`. Legacy `current` maps to `active`. Normal questions retrieve only `active` chunks; year-specific and comparison questions also retrieve `archived` chunks. `superseded` chunks are never retrieved. `effective_year` is read only from metadata in the range 1900–2099 and is never inferred from `published_date`.
 
@@ -61,11 +61,11 @@ The mock dataset contains:
 ## Retrieval
 
 1. The query is lowercased, converted to NFC, and normalized to single spaces. Whole-token acronyms listed in `app/uit_synonyms.json` are expanded in the query only. Vietnamese diacritics and punctuation are preserved.
-2. `plan_retrieval` detects standalone years and comparison cues. Normal questions search `active` chunks. Year or comparison questions search both `active` and `archived` chunks and are split into one sub-query per detected year.
-3. Dense and sparse searches run in parallel, each returning up to 20 candidates. Results are merged by `chunk_id` with Reciprocal Rank Fusion (`k = 60`).
-4. `superseded` chunks are excluded, and status/year filters are applied before reranking. When the query contains a time cue such as `mới nhất`, `hiện tại`, `năm nay`, `học kỳ này`, or a year, valid publication dates receive a small recency bonus. The bonus only affects which 20 candidates are reranked.
-5. One reranker batch scores the candidates with `BAAI/bge-reranker-v2-m3`. The retriever returns at most 5 chunks whose raw logit is finite and strictly greater than `min_score`, ordered by descending `rerank_score`.
-6. `retrieve_by_year` returns `YearRetrieval` entries with up to 3 hits per detected year, matching `effective_year` exactly.
+2. `plan_retrieval` detects explicit years and comparison cues. Normal questions search `active` chunks; questions about years or older versions also search `archived` chunks. An academic-year range such as `2025–2026` stays intact in each subquery and does not by itself imply a comparison.
+3. For each search, dense and sparse backends run in parallel, each returning up to 20 candidates. Results are merged by `chunk_id` with Reciprocal Rank Fusion (`k = 60`).
+4. Status and effective-year filters run before reranking. An explicit year requires an exact `effective_year` match, so undated chunks never count as evidence for a specific year. Time cues such as `mới nhất`, `hiện tại`, `năm nay`, `học kỳ này`, or an explicit year add a small publication-date bonus before selecting up to 20 candidates for reranking.
+5. `BAAI/bge-reranker-v2-m3` scores each search in one batch. `retrieve()` returns at most 5 unique chunks sorted by descending `rerank_score`; only finite scores strictly above `min_score` qualify.
+6. Use `retrieve_by_year()` for comparisons. It returns up to 3 hits per detected year by default, including an empty result for any requested year without matching evidence. Flatten those groups in year order when passing hits to `generate()`; unlike the flat retrieval cutoff, this preserves each year's evidence.
 
 `min_score` defaults to `0.0` and is an uncalibrated starting threshold. An empty query returns `[]`. A missing or unusable index raises `IndexNotReadyError`. The reranker loads a local model only and does not download weights.
 
@@ -77,11 +77,11 @@ The retriever only reads a finished Chroma collection. By default it opens colle
 
 `app/prompting.py` builds a strict Vietnamese system prompt. The model must use only `<context>`, avoid outside knowledge, return a fixed Vietnamese no-data sentence when evidence is missing, follow the authority priority, handle conflicts by `published_date`, and follow forum attribution rules:
 
-- teacher or staff answers are presented as official guidance and include `display_author`, `author_role`, and the post date;
+- answers attributed to likely teachers or staff are presented as forum guidance, with `display_author`, `author_role`, and the post date; they do not replace formal UIT regulations;
 - student or unknown-role comments are presented cautiously as personal opinions and never as school regulations;
 - teacher answers take precedence over student comments when both are present.
 
-Year comparison questions use the Markdown table `| Tiêu chí | Năm X | Năm Y |`. A side without data must contain `Chưa có dữ liệu trong hệ thống`, without inference.
+Year comparisons use a Markdown table (`| Tiêu chí | Năm X | Năm Y |`) with one column per requested year. A year without evidence must show `Chưa có dữ liệu trong hệ thống`, without inference.
 
 The context format is:
 
@@ -96,11 +96,25 @@ The context format is:
 Câu hỏi của sinh viên: {user_query}
 ```
 
-The commenter line is included only for forum sources. All metadata and text are XML-escaped. Year questions render separate `<context>` blocks, each with a `Năm: {year}` header and up to 3 sources.
+Only forum sources include the commenter line. Metadata, source text, and the question are XML-escaped. Explicit years use separate `<context>` blocks labeled `Năm: {year}`; chunks for other years are excluded. Each block can hold up to 3 sources within the global `max_hits` budget (default 5). Set `max_hits=3 * len(year_groups)` when you want to pass all default results from `retrieve_by_year()`.
 
-`generate(question, hits, llm=...)` renders the prompt, calls the LLM, and validates the JSON object `{"answer", "citations", "has_answer"}`. Citation metadata always comes from the source chunk, never from the model. Only indices present in the prompt are accepted. Unknown `[n]` markers are removed; an answer with only unknown markers becomes a no-answer result. `has_answer` must be a boolean, the answer must be non-empty, and at least one valid citation or marker is required. Malformed JSON and missing or blank sources return the fixed no-answer text without calling the model.
+`generate(question, hits, llm=...)` renders the prompt and validates the model's JSON response with fields `answer`, `citations`, and `has_answer`. Citation metadata comes from the source chunk, not the model. Unknown `[n]` markers are removed; an answer with only unknown markers is rejected. An accepted answer needs `has_answer: true`, non-empty text, and at least one valid citation or marker. With no usable evidence the model is not called. A model abstention or malformed response also returns the fixed no-data text with no citations. Citation validation checks source indices; it does not prove every claim follows from the cited evidence.
 
-The `llm` argument is any callable `(prompt: str) -> str`. Without it, `default_llm()` reads `LLM_BASE_URL`, `LLM_MODEL` (default `Qwen/Qwen2.5-7B-Instruct`), optional `LLM_API_KEY`, `LLM_TEMPERATURE` (default `0.0`; recommended values are `0.0` or `0.1`), and `LLM_TIMEOUT` (default 60 seconds). It calls an OpenAI-compatible `/chat/completions` endpoint through `httpx`. The API key is never included in the prompt. If `LLM_BASE_URL` is missing, `GenerationUnavailableError` is raised. Recommended models are `Qwen/Qwen2.5-7B-Instruct` and `AITeamVN/GRPO-VI-Qwen2-7B-RAG`.
+## Qwen serving and fine-tuning
+
+[`Qwen/Qwen2.5-7B-Instruct`](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct) is the generation baseline and the starting checkpoint for fine-tuning. It does not replace the embedding model or BGE reranker.
+
+Serve Qwen through an OpenAI-compatible chat endpoint and configure the app, for example in PowerShell:
+
+```powershell
+$env:LLM_BASE_URL = "http://127.0.0.1:8000/v1"
+$env:LLM_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+$env:LLM_TEMPERATURE = "0.0"
+```
+
+`default_llm()` sends the policy as a `system` message and the context and question as a `user` message. Optional `LLM_API_KEY` goes in the authorization header; `LLM_TIMEOUT` defaults to 60 seconds. Set `LLM_MODEL` to the served model name to use a fine-tuned checkpoint with the same interface. For offline tests, pass an `llm` callable instead. With usable evidence but neither an endpoint nor a callable, generation raises `GenerationUnavailableError`.
+
+For supervised fine-tuning, build the inference prompt with `app.generator.build_prompt(question, hits)` and convert it to chat messages with `app.prompting.split_prompt_messages(prompt)`. Append one `assistant` message containing only the expected JSON, then format the messages with Qwen's tokenizer and chat template. Train on how to use evidence, cite it, and abstain when it is missing; keep changing rules and figures in the retrieval index rather than relying on model memory. Hold out documents and their near-duplicate revisions from training, then compare base and fine-tuned Qwen on the same Vietnamese questions, retrieved contexts, and decoding settings. Track answer accuracy, citation validity, and failures to abstain alongside retrieval metrics. Keep training examples containing real UIT data and checkpoints local. The bundled mock chunks are test fixtures, not a training dataset.
 
 ## Evaluation
 
@@ -113,23 +127,21 @@ The `llm` argument is any callable `(prompt: str) -> str`. Without it, `default_
 
 ## Example
 
+Given a prepared index, construct `Retriever.from_chroma(embed_query)` with the same embedding model used to build it. For a year comparison, pass the grouped results to the generator:
+
 ```python
-from app.retriever import Retriever
 from app.generator import generate
-from shared.schema import IndexNotReadyError
+from app.retriever import Retriever
 
-def embed_query(text: str) -> list[float]:
-    raise NotImplementedError  # use the embedding model that built the index
 
-try:
-    retriever = Retriever.from_chroma(embed_query)
-except IndexNotReadyError as exc:
-    print(f"Retrieval is not available: {exc}")
-else:
-    hits = retriever.retrieve("Học phí năm nay là bao nhiêu?")
-    result = generate("Học phí năm nay là bao nhiêu?", hits)
-    print(result.to_json())
+def compare_years(retriever: Retriever) -> str:
+    question = "So sánh số tín chỉ tối đa năm 2013 và 2026"
+    groups = retriever.retrieve_by_year(question)
+    hits = [hit for group in groups for hit in group.hits]
+    return generate(question, hits, max_hits=max(1, 3 * len(groups))).to_json()
 ```
+
+Normal questions can pass `retriever.retrieve(question)` directly to `generate`. To run the comparison path against synthetic data without model weights or a Chroma index, run `python -m unittest discover -s tests -p test_part6_integration.py -v`.
 
 ## Setup and tests
 

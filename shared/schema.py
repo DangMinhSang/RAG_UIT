@@ -43,14 +43,17 @@ _MAX_SOURCE_URL_CHARS = 8192
 
 def mask_forum_student_id(name: str) -> str | None:
     """Mask decimal student IDs in bare names or student display labels."""
-    match = re.fullmatch(
-        r"(\d{7,10})|sinh viên \((\d{7,10})\)", unicodedata.normalize("NFC", name), re.IGNORECASE
-    )
-    if match is None:
-        return None
-    digits = match[1] or match[2]
-    prefix = "".join(str(unicodedata.decimal(char)) for char in digits[:4])
-    return f"Sinh viên ({prefix}****)"
+    folded = " ".join(unicodedata.normalize("NFKC", name).casefold().split())
+    match = re.fullmatch(r"(\d{7,10})|sinh viên *\( *(\d{7,10}) *\)", folded)
+    if match is not None:
+        digits = match[1] or match[2]
+        prefix = "".join(str(unicodedata.decimal(char)) for char in digits[:4])
+        return f"Sinh viên ({prefix}****)"
+    if re.fullmatch(r"sinh viên \([0-9]{4}\*{4}\)", folded):
+        return name
+    if re.match(r"sinh viên\b.*\d", folded):
+        return "Sinh viên"
+    return None
 
 
 def classify_forum_author(author_name: object) -> dict[str, str]:
@@ -208,14 +211,15 @@ def classify_source_authority(
     """Classify by URL first, then by type if ``source_url`` is ``None``.
 
     Forum authority always comes from its author. Other UIT hosts are ``high``,
-    Facebook hosts are ``medium``, and other hosts or invalid URLs are ``low``.
+    Facebook hosts are ``medium`` and other valid hosts are ``low``.
+    Rejected URLs and forum records without a URL stay ``community``.
     A valid ``declared`` level is used only without a URL and for types other
     than forum or Facebook.
     """
     if source_url is not None:
         host = source_url_host(source_url)
         if host is None:
-            return "low"
+            return "community"
         if _is_forum_host(host):
             return classify_forum_author(author_name)["authority_level"]
         if _is_uit_official_host(host):
@@ -226,7 +230,7 @@ def classify_source_authority(
 
     kind = source_type.strip().lower() if isinstance(source_type, str) else ""
     if kind == "forum":
-        return classify_forum_author(author_name)["authority_level"]
+        return "community"
     if kind in _FACEBOOK_SOURCE_TYPES:
         return "medium"
     return normalize_authority(declared) or "low"

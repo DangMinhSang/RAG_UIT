@@ -38,6 +38,7 @@ _FACEBOOK_SOURCE_TYPES = {"facebook", "facebook_post"}
 _MARKER = re.compile(r"\[([0-9]+)\]")
 _JSON_FENCE = re.compile(r"```(?:json)?[^\S\r\n]*\r?\n(.*)\r?\n```", re.IGNORECASE | re.DOTALL)
 _MAX_MODEL_OUTPUT_CHARS = 65536
+_MAX_HTTP_RESPONSE_BYTES = 1024 * 1024
 
 
 class LLM(Protocol):
@@ -127,7 +128,7 @@ def _matches_host(host: str | None, domain: str) -> bool:
 
 def _source_type(metadata: Mapping[str, Any], raw_url: Any, host: str | None) -> str:
     declared = (_clean(metadata.get("source_type")) or "").lower()
-    if _matches_host(host, "forum.uit.edu.vn") or (raw_url is None and declared == "forum"):
+    if _matches_host(host, "forum.uit.edu.vn") or (host is None and declared == "forum"):
         return "forum"
     if any(_matches_host(host, domain) for domain in _FACEBOOK_HOSTS):
         return declared if declared in _FACEBOOK_SOURCE_TYPES else "facebook"
@@ -149,12 +150,12 @@ def _forum_author_fields(metadata: Mapping[str, Any]) -> tuple[str, str, str]:
             return author["display_author"], author["author_role"], author["authority_level"]
     display = _clean(metadata.get("display_author")) or "Thành viên"
     folded = display.casefold()
+    if re.fullmatch(r"sinh viên \([0-9]{4}\*{4}\)", folded):
+        return display, "sinh_vien", "community"
     masked = mask_forum_student_id(display)
     if masked is not None:
         ascii_id = re.fullmatch(r"[0-9]{7,10}|sinh viên \([0-9]{7,10}\)", folded)
         return masked, "sinh_vien" if ascii_id else "chua_ro", "community"
-    if re.fullmatch(r"sinh viên \([0-9]{4}\*{4}\)", folded):
-        return display, "sinh_vien", "community"
     return display, "chua_ro", "community"
 
 
@@ -184,6 +185,10 @@ def _collect_sources(hits: Sequence[RetrievalHit], max_chars: int) -> list[_Sour
         author_role: str | None = None
         if source_type == "forum":
             display_author, author_role, authority_level = _forum_author_fields(metadata)
+            if host is None:
+                authority_level = "community"
+                if author_role == "giang_vien_can_bo":
+                    author_role = "chua_ro"
         else:
             authority_level = classify_source_authority(
                 source_type=source_type,
@@ -447,7 +452,7 @@ def default_llm() -> LLM:
     def call(prompt: str) -> str:
         import httpx
 
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
         if config.api_key:
             headers["Authorization"] = f"Bearer {config.api_key}"
         payload = {
@@ -455,12 +460,17 @@ def default_llm() -> LLM:
             "messages": split_prompt_messages(prompt),
             "temperature": config.temperature,
         }
-        response = httpx.post(
-            endpoint, json=payload, headers=headers, timeout=config.timeout
-        )
-        response.raise_for_status()
+        body = bytearray()
+        with httpx.stream("POST", endpoint, json=payload, headers=headers, timeout=config.timeout) as response:
+            response.raise_for_status()
+            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                raise ValueError("Unsupported LLM response content encoding")
+            for part in response.iter_raw():
+                if len(body) + len(part) > _MAX_HTTP_RESPONSE_BYTES:
+                    raise ValueError("LLM response body too large")
+                body.extend(part)
         try:
-            content = response.json()["choices"][0]["message"]["content"]
+            content = loads(body)["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise ValueError("LLM response has no message content") from exc
         if not isinstance(content, str):

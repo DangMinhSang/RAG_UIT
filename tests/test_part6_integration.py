@@ -4,6 +4,7 @@ import json
 import sys
 import unittest
 from collections.abc import Sequence
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,7 +82,9 @@ class Part6IntegrationTests(unittest.TestCase):
             "answer": "Tối đa 24 tín chỉ [1].", "citations": [{"index": 1}], "has_answer": True,
         }
 
-        def post(url, *, json, headers, timeout):
+        @contextmanager
+        def stream(method, url, *, json, headers, timeout):
+            self.assertEqual(method, "POST")
             self.assertEqual(url, "http://127.0.0.1:8000/v1/chat/completions")
             self.assertEqual(json["model"], "Qwen/Qwen2.5-7B-Instruct")
             self.assertEqual(json["temperature"], 0.0)
@@ -90,15 +93,17 @@ class Part6IntegrationTests(unittest.TestCase):
             self.assertEqual(user["role"], "user")
             self.assertTrue(user["content"].startswith("<context>\nNăm: 2026\n"))
             self.assertTrue(user["content"].endswith(f"Câu hỏi của sinh viên: {question}"))
-            return response
+            yield response
 
+        raw = json.dumps({"choices": [{"message": {"content": json.dumps(model_response)}}]}).encode()
         response = SimpleNamespace(
+            headers={},
             raise_for_status=lambda: None,
-            json=lambda: {"choices": [{"message": {"content": json.dumps(model_response)}}]},
+            iter_raw=lambda: iter((raw,)),
         )
         with (
             patch.dict("os.environ", {"LLM_BASE_URL": "http://127.0.0.1:8000/v1"}, clear=True),
-            patch.dict(sys.modules, {"httpx": SimpleNamespace(post=post)}),
+            patch.dict(sys.modules, {"httpx": SimpleNamespace(stream=stream)}),
         ):
             result = generate(question, hits)
         self.assertTrue(result.has_answer)

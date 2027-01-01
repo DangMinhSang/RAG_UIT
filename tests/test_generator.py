@@ -213,7 +213,7 @@ class PromptFormattingTests(unittest.TestCase):
             "q", [hit("a", text="body", source_url="http://[")]
         )
         self.assertIn("[1] Tiêu đề: Không rõ tiêu đề", prompt)
-        self.assertIn("source_type: unknown | authority_level: low", prompt)
+        self.assertIn("source_type: unknown | authority_level: community", prompt)
         self.assertIn("effective_year: không rõ | published_date: không rõ", prompt)
 
     def test_non_ascii_digit_index_does_not_crash(self):
@@ -370,7 +370,7 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(result, generator.GenerationResult(NO_DATA_TEXT, (), False))
         self.assertEqual(llm.prompts, [])
 
-    def test_invalid_source_urls_are_not_cited_or_treated_as_forum(self):
+    def test_invalid_forum_links_are_omitted_but_keep_community_attribution(self):
         urls = (
             "http://[", "https://forum.uit.edu.vn:bad/threads/1",
             "https://forum.uit.edu.vn:65536/threads/1",
@@ -387,9 +387,9 @@ class GenerationTests(unittest.TestCase):
                     "a", source_url=url, source_type="forum", author_name="TS. Nguyen Van A",
                 )], llm=llm)
                 self.assertIsNone(result.citations[0].source_url)
-                self.assertEqual(result.citations[0].source_type, "unknown")
-                self.assertNotIn("Người bình luận", llm.prompts[0])
-                self.assertIn("source_type: unknown | authority_level: low", llm.prompts[0])
+                self.assertEqual(result.citations[0].source_type, "forum")
+                self.assertIn("Người bình luận: TS. Nguyen Van A (vai trò: chua_ro)", llm.prompts[0])
+                self.assertIn("source_type: forum | authority_level: community", llm.prompts[0])
 
     def test_at_sign_in_path_or_query_keeps_valid_source_url_and_authority(self):
         cases = [
@@ -626,9 +626,11 @@ class GenerationTests(unittest.TestCase):
         self.assertIn(result.citations[0].excerpt, "abcdef")
 
     def test_default_llm_uses_config_and_does_not_leak_key(self):
+        body = b'{"choices":[{"message":{"content":"{}"}}]}'
         response = type("R", (), {
+            "headers": {},
             "raise_for_status": lambda self: None,
-            "json": lambda self: {"choices": [{"message": {"content": "{}"}}]},
+            "iter_raw": lambda self: iter((body,)),
         })()
         env = {
             "LLM_BASE_URL": "https://llm.test/v1/",
@@ -637,14 +639,14 @@ class GenerationTests(unittest.TestCase):
             "LLM_TEMPERATURE": "0.1",
             "LLM_TIMEOUT": "30",
         }
-        with patch.dict("os.environ", env, clear=True), patch("httpx.post", return_value=response) as post:
+        with patch.dict("os.environ", env, clear=True), patch("httpx.stream") as stream:
+            stream.return_value.__enter__.return_value = response
             result = generator.generate("q", [hit("a")])
             generator.default_llm()("standalone question")
         self.assertFalse(result.has_answer)
-        formatted_call, fallback_call = post.call_args_list
-        url = formatted_call.args[0]
+        formatted_call, fallback_call = stream.call_args_list
         kwargs = formatted_call.kwargs
-        self.assertEqual(url, "https://llm.test/v1/chat/completions")
+        self.assertEqual(formatted_call.args, ("POST", "https://llm.test/v1/chat/completions"))
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer secret")
         self.assertEqual(kwargs["json"]["model"], "m")
         self.assertEqual(kwargs["json"]["temperature"], 0.1)
@@ -662,6 +664,31 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(fallback_call.kwargs["json"]["messages"], [
             {"role": "user", "content": "standalone question"},
         ])
+
+    def test_http_rejects_over_budget_body_without_consuming_tail(self):
+        import httpx
+
+        class OversizedStream(httpx.SyncByteStream):
+            def __iter__(self):
+                for _ in range(16):
+                    yield b"x" * 65536
+                yield b"x"
+                self.fail_if_read_further()
+
+            def fail_if_read_further(self):
+                raise AssertionError("Oversized HTTP response was not closed")
+
+        response = httpx.Response(200, request=httpx.Request("POST", "http://127.0.0.1/v1"),
+                                  stream=OversizedStream())
+        with (
+            patch.dict("os.environ", {"LLM_BASE_URL": "http://127.0.0.1/v1"}, clear=True),
+            patch("httpx.stream") as stream,
+            patch("httpx.post", side_effect=AssertionError("Response must be streamed")),
+        ):
+            stream.return_value.__enter__.return_value = response
+            with self.assertRaisesRegex(ValueError, "response.*too large"):
+                generator.default_llm()("q")
+        self.assertEqual(stream.call_args.kwargs["headers"]["Accept-Encoding"], "identity")
 
     def test_missing_backend_raises(self):
         with patch.dict("os.environ", {}, clear=True):

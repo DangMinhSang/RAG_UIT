@@ -81,6 +81,16 @@ class ClassifyForumAuthorTests(unittest.TestCase):
                     "display_author": "Sinh viên (1234****)",
                 })
 
+    def test_student_display_formats_do_not_disclose_unmasked_values(self):
+        for label, display in (
+            ("Sinh  viên　（１２３４５６７）", "Sinh viên (1234****)"),
+            ("Sinh viên (1234-5678)", "Sinh viên"),
+        ):
+            with self.subTest(label=label):
+                author = classify_forum_author(label)
+                self.assertEqual(author["display_author"], display)
+                self.assertEqual(author["authority_level"], "community")
+
     def test_letter_detection_is_unicode_aware(self):
         self.assertEqual(classify_forum_author("李明")["author_role"], "giang_vien_can_bo")
         self.assertEqual(classify_forum_author("李明")["authority_level"], "medium_high")
@@ -204,20 +214,20 @@ class ClassifySourceAuthorityTests(unittest.TestCase):
                 self.assertEqual(classify_source_authority(source_type="web", source_url=url), "high")
 
     def test_authority_host_spoofing_rejected(self):
-        spoofs = [
-            "https://uit.edu.vn.evil.com/thong-bao",
-            "https://evil.com/uit.edu.vn/quy-che.pdf",
-            "https://forum.uit.edu.vn.evil.com/thread",
-            "https://notuit.edu.vn/x",
-            "https://uit.edu.vn@evil.com/x",
-            "https://user:pass@daa.uit.edu.vn/x",
-            "ftp://daa.uit.edu.vn/x",
-            "javascript:alert(1)//uit.edu.vn",
-            "//daa.uit.edu.vn/x",
-        ]
-        for url in spoofs:
+        spoofs = (
+            ("https://uit.edu.vn.evil.com/thong-bao", "low"),
+            ("https://evil.com/uit.edu.vn/quy-che.pdf", "low"),
+            ("https://forum.uit.edu.vn.evil.com/thread", "low"),
+            ("https://notuit.edu.vn/x", "low"),
+            ("https://uit.edu.vn@evil.com/x", "community"),
+            ("https://user:pass@daa.uit.edu.vn/x", "community"),
+            ("ftp://daa.uit.edu.vn/x", "community"),
+            ("javascript:alert(1)//uit.edu.vn", "community"),
+            ("//daa.uit.edu.vn/x", "community"),
+        )
+        for url, expected in spoofs:
             with self.subTest(url=url):
-                self.assertEqual(classify_source_authority(source_type="web", source_url=url), "low")
+                self.assertEqual(classify_source_authority(source_type="web", source_url=url), expected)
 
     def test_invalid_supplied_url_does_not_fall_back(self):
         urls = (
@@ -245,7 +255,7 @@ class ClassifySourceAuthorityTests(unittest.TestCase):
                 with self.subTest(url=url, kind=kind):
                     self.assertEqual(classify_source_authority(
                         source_type=kind, source_url=url, author_name="Nguyễn Văn A", declared="high",
-                    ), "low")
+                    ), "community")
 
     def test_source_url_host_normalizes_dns_but_keeps_literal_brackets(self):
         for url, expected in (
@@ -264,7 +274,7 @@ class ClassifySourceAuthorityTests(unittest.TestCase):
         for url in ("https://tên.uit.edu.vn/quy-che", max_url + "a"):
             with self.subTest(url=url[:40]):
                 self.assertIsNone(source_url_host(url))
-                self.assertEqual(classify_source_authority(source_type="web", source_url=url), "low")
+                self.assertEqual(classify_source_authority(source_type="web", source_url=url), "community")
         self.assertEqual(source_url_host("https://uit.edu.vn/quy-chế"), "uit.edu.vn")
         self.assertEqual(source_url_host("https://xn--tn-bja.uit.edu.vn/"), "xn--tn-bja.uit.edu.vn")
 
@@ -314,7 +324,7 @@ class ClassifySourceAuthorityTests(unittest.TestCase):
                 with self.subTest(kind=kind, url=url, author=author, declared=declared):
                     self.assertEqual(classify_source_authority(
                         source_type=kind, source_url=url, author_name=author, declared=declared,
-                    ), expected)
+                    ), expected if url else "community")
 
     def test_facebook_rules(self):
         for url in ("https://facebook.com/uit.page/posts/1", "https://www.facebook.com/uit",
@@ -336,7 +346,7 @@ class ClassifySourceAuthorityTests(unittest.TestCase):
         self.assertEqual(classify_source_authority(source_type="web", source_url=None), "low")
         self.assertEqual(classify_source_authority(source_type=None, source_url=None), "low")
         self.assertEqual(classify_source_authority(source_type="forum", source_url=None,
-                                                  author_name="Nguyễn Văn A"), "medium_high")
+                                                  author_name="Nguyễn Văn A"), "community")
         self.assertEqual(classify_source_authority(source_type="forum", source_url=None,
                                                   author_name="1234567"), "community")
 

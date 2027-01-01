@@ -11,19 +11,33 @@ from shared.schema import Chunk, IndexNotReadyError
 _FIELDS = ("ids", "documents", "metadatas")
 
 
+def _chroma_error_types(errors: Any, labels: Sequence[str] | None = None) -> tuple[type[BaseException], ...]:
+    """Collect chromadb exception classes when the installed version exposes them."""
+    if labels is None:
+        labels = tuple(name for name in dir(errors) if not name.startswith("_"))
+    return tuple(
+        cls for label in labels
+        if isinstance(cls := getattr(errors, label, None), type)
+        and issubclass(cls, BaseException)
+    )
+
+
 def open_collection(path: Path, name: str):
     """Open an existing local collection without a default embedder."""
     if not path.is_dir():
         raise IndexNotReadyError(f"Chroma index directory does not exist: {path}")
 
-    import chromadb
-
-    client = chromadb.PersistentClient(path=str(path), settings=chromadb.Settings(anonymized_telemetry=False))
+    try:
+        import chromadb
+    except ImportError as exc:
+        raise IndexNotReadyError(f"Vector store is not ready: {path}") from exc
     errors = getattr(chromadb, "errors", None)
-    missing_errors = tuple(
-        cls for label in ("NotFoundError", "InvalidCollectionException")
-        if isinstance(cls := getattr(errors, label, None), type)
-    )
+    open_errors = (OSError, RuntimeError, ValueError) + _chroma_error_types(errors)
+    try:
+        client = chromadb.PersistentClient(path=str(path), settings=chromadb.Settings(anonymized_telemetry=False))
+    except open_errors as exc:
+        raise IndexNotReadyError(f"Vector store is not ready: {path}") from exc
+    missing_errors = _chroma_error_types(errors, ("NotFoundError", "InvalidCollectionException"))
     try:
         return client.get_collection(name=name, embedding_function=None)
     except missing_errors as exc:

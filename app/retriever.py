@@ -164,6 +164,17 @@ class Retriever:
             min_score=min_score,
         )
 
+    @classmethod
+    def from_pipeline_index(
+        cls,
+        embed_query: Callable[[str], Sequence[float]] | None = None,
+        **kwargs,
+    ) -> "Retriever":
+        """Open the offline pipeline artifacts (Chroma + BM25 pickle) read-only."""
+        from app.pipeline_index import open_pipeline_index
+
+        return open_pipeline_index(embed_query=embed_query, **kwargs)
+
     def retrieve(self, query: str) -> list[RetrievalHit]:
         query = self._normalize(query)
         if not query:

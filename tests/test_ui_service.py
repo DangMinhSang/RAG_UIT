@@ -1,5 +1,7 @@
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from app.generator import GenerationResult
@@ -7,6 +9,7 @@ from app.prompting import NO_DATA_TEXT, SYSTEM_PROMPT, split_prompt_messages
 from app.retriever import RetrievalHit
 from data_pipeline.chunking import load_chunks
 from shared.config import DEFAULT_MOCK_CHUNKS_PATH
+from shared.schema import IndexNotReadyError
 from app.ui_service import (
     DEMO_EXAMPLES,
     DemoQuestionUnavailable,
@@ -14,6 +17,7 @@ from app.ui_service import (
     answer_demo,
     answer_question,
     load_local_chat_config,
+    open_local_index,
     render_answer,
 )
 
@@ -102,6 +106,73 @@ class LocalTests(unittest.TestCase):
                 with self.assertRaises(LocalSetupError) as failure:
                     load_local_chat_config()
                 self.assertNotIn("secret", str(failure.exception))
+
+
+class OpenLocalIndexTests(unittest.TestCase):
+    def test_explicit_model_dir_is_resolved_and_passed_to_embed_query_builder(self):
+        with tempfile.TemporaryDirectory() as raw_dir:
+            model_dir = str(Path(raw_dir).resolve())
+            embed_query = Mock(name="embed_query")
+            retriever = Mock(name="retriever")
+            with patch.dict(os.environ, {"RAG_UIT_EMBEDDING_MODEL": f" {raw_dir} "}, clear=False), \
+                    patch("app.pipeline_index.build_embed_query", return_value=embed_query) as build, \
+                    patch("app.pipeline_index.open_pipeline_index", return_value=retriever) as open_index:
+                result = open_local_index()
+        self.assertIs(result, retriever)
+        build.assert_called_once_with(model_dir)
+        open_index.assert_called_once_with(embed_query=embed_query)
+
+    def test_missing_model_dir_raises_embedding_path_required_before_build(self):
+        with patch.dict(os.environ, {"RAG_UIT_EMBEDDING_MODEL": "does/not/exist"}, clear=False), \
+                patch("app.pipeline_index.build_embed_query") as build, \
+                patch("app.pipeline_index.open_pipeline_index") as open_index:
+            with self.assertRaises(LocalSetupError) as failure:
+                open_local_index()
+        self.assertEqual(str(failure.exception), "embedding_path_required")
+        build.assert_not_called()
+        open_index.assert_not_called()
+
+    def test_embedding_load_failure_maps_to_embedding_unavailable(self):
+        with tempfile.TemporaryDirectory() as raw_dir, \
+                patch.dict(os.environ, {"RAG_UIT_EMBEDDING_MODEL": raw_dir}, clear=False), \
+                patch("app.pipeline_index.build_embed_query", side_effect=IndexNotReadyError("boom")), \
+                patch("app.pipeline_index.open_pipeline_index") as open_index:
+            with self.assertRaises(LocalSetupError) as failure:
+                open_local_index()
+        self.assertEqual(str(failure.exception), "embedding_unavailable")
+        self.assertIsNone(failure.exception.__cause__)
+        open_index.assert_not_called()
+
+    def test_index_not_ready_propagates(self):
+        with tempfile.TemporaryDirectory() as raw_dir, \
+                patch.dict(os.environ, {"RAG_UIT_EMBEDDING_MODEL": raw_dir}, clear=False), \
+                patch("app.pipeline_index.build_embed_query", return_value=Mock()), \
+                patch("app.pipeline_index.open_pipeline_index", side_effect=IndexNotReadyError("no index")):
+            with self.assertRaises(IndexNotReadyError):
+                open_local_index()
+
+    def test_unset_env_uses_pipeline_embedding_model_resolution(self):
+        embed_query = Mock(name="embed_query")
+        retriever = Mock(name="retriever")
+        with patch.dict(os.environ, {}, clear=True), \
+                patch("app.pipeline_index.resolve_embedding_model", return_value="BAAI/bge-m3") as resolve, \
+                patch("app.pipeline_index.build_embed_query", return_value=embed_query) as build, \
+                patch("app.pipeline_index.open_pipeline_index", return_value=retriever) as open_index:
+            result = open_local_index()
+        self.assertIs(result, retriever)
+        resolve.assert_called_once_with()
+        build.assert_called_once_with("BAAI/bge-m3")
+        open_index.assert_called_once_with(embed_query=embed_query)
+
+    def test_blank_env_uses_pipeline_embedding_model_resolution(self):
+        embed_query = Mock(name="embed_query")
+        with patch.dict(os.environ, {"RAG_UIT_EMBEDDING_MODEL": "   "}, clear=True), \
+                patch("app.pipeline_index.resolve_embedding_model", return_value="BAAI/bge-m3") as resolve, \
+                patch("app.pipeline_index.build_embed_query", return_value=embed_query) as build, \
+                patch("app.pipeline_index.open_pipeline_index", return_value=Mock()):
+            open_local_index()
+        resolve.assert_called_once_with()
+        build.assert_called_once_with("BAAI/bge-m3")
 
 
 class RenderingTests(unittest.TestCase):

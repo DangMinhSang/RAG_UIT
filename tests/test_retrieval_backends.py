@@ -22,6 +22,42 @@ class RetrievalBackendTests(unittest.TestCase):
         chroma.PersistentClient.assert_called_once_with(path=str(path), settings=chroma.Settings.return_value)
         client.get_collection.assert_called_once_with(name="chunks", embedding_function=None)
 
+    def test_open_collection_wraps_missing_chromadb_as_index_not_ready(self):
+        path = Path(__file__).parent
+        with patch.dict(sys.modules, {"chromadb": None}):
+            with self.assertRaises(IndexNotReadyError) as raised:
+                self.backends.open_collection(path, "chunks")
+        self.assertIn("Vector store is not ready", str(raised.exception))
+        self.assertIsInstance(raised.exception.__cause__, ModuleNotFoundError)
+
+    def test_open_collection_wraps_client_open_failure_as_index_not_ready(self):
+        path = Path(__file__).parent
+        error = RuntimeError("corrupt sqlite index")
+        chroma = SimpleNamespace(PersistentClient=Mock(side_effect=error), Settings=Mock())
+        with patch.dict(sys.modules, {"chromadb": chroma}):
+            with self.assertRaises(IndexNotReadyError) as raised:
+                self.backends.open_collection(path, "chunks")
+        self.assertIn("Vector store is not ready", str(raised.exception))
+        self.assertIs(raised.exception.__cause__, error)
+
+    def test_open_collection_wraps_os_and_value_open_failures(self):
+        path = Path(__file__).parent
+        for error in (OSError("locked"), ValueError("bad settings")):
+            with self.subTest(error=error):
+                chroma = SimpleNamespace(PersistentClient=Mock(side_effect=error), Settings=Mock())
+                with patch.dict(sys.modules, {"chromadb": chroma}):
+                    with self.assertRaises(IndexNotReadyError) as raised:
+                        self.backends.open_collection(path, "chunks")
+                self.assertIn("Vector store is not ready", str(raised.exception))
+                self.assertIs(raised.exception.__cause__, error)
+
+    def test_open_collection_missing_dir_wins_before_chromadb_import(self):
+        chroma = SimpleNamespace(PersistentClient=Mock(), Settings=Mock())
+        with patch.dict(sys.modules, {"chromadb": chroma}):
+            with self.assertRaisesRegex(IndexNotReadyError, "does not exist"):
+                self.backends.open_collection(Path(__file__).parent / "nonexistent-index", "chunks")
+        chroma.PersistentClient.assert_not_called()
+
     def test_dense_query_uses_embedding_and_preserves_rank_and_metadata(self):
         collection = Mock()
         collection.count.return_value = 2

@@ -28,7 +28,17 @@ python -m pip install "streamlit>=1.50"
 python -m streamlit run app/ui.py
 ```
 
-Open [127.0.0.1:8501](http://127.0.0.1:8501). The interface and answers default to Vietnamese; select **English** to switch both. Try a credit-limit comparison and open its citations. Demo mode uses synthetic records and does not call a model. To connect your own index and local Qwen server, follow the [UI setup](docs/developer-guide.md#launch-the-ui). FastAPI is still a placeholder.
+Open [127.0.0.1:8501](http://127.0.0.1:8501). The interface and answers default to Vietnamese; select **English** to switch both. Try a credit-limit comparison and open its citations. Demo mode uses synthetic records and does not call a model. To connect your own index and local Qwen server, follow the [UI setup](docs/developer-guide.md#launch-the-ui). The research desk and the local FastAPI API both read the same offline pipeline index (`data/vector_store/chroma` and `data/bm25_index.pkl`).
+
+## Local API
+
+```sh
+python -m uvicorn app.api:app --host 127.0.0.1 --port 8000
+curl -s http://127.0.0.1:8000/query -H "Content-Type: application/json" \
+  -d '{"question": "Số tín chỉ tối đa là bao nhiêu?", "language": "vi"}'
+```
+
+The API binds to loopback only and has no authentication; see [HTTP API](docs/developer-guide.md#http-api) for endpoints, errors, and security notes. `python scripts/smoke_loopback.py --check` verifies artifacts and settings without secrets; `--offline` runs a synthetic loopback smoke test with a stub model server.
 
 ## Offline data pipeline
 
@@ -50,4 +60,4 @@ python -X utf8 scripts/package_bundle.py             # optional handover bundle
 
 ## Develop locally
 
-See the [developer guide](docs/developer-guide.md) to prepare a Chroma index, configure a Qwen endpoint, or evaluate retrieval and abstention. The repository ships synthetic fixtures only; crawler code, crawled content, and prepared indexes stay local.
+See the [developer guide](docs/developer-guide.md) to prepare the pipeline index, run the Local API, configure a Qwen endpoint, or evaluate retrieval and abstention. The repository ships synthetic fixtures only; crawler code, crawled content, and prepared indexes stay local.

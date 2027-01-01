@@ -124,18 +124,22 @@ def local_chat_client() -> LLM:
 
 
 def open_local_index() -> Retriever:
-    model_path = os.getenv("RAG_UIT_EMBEDDING_MODEL", "").strip()
-    if not model_path or not Path(model_path).is_dir():
-        raise LocalSetupError("embedding_path_required")
-    try:
-        from sentence_transformers import SentenceTransformer
+    """Open the persistent pipeline index (Chroma + BM25) in local mode."""
+    from app import pipeline_index
+    from shared.schema import IndexNotReadyError
 
-        model = SentenceTransformer(
-            str(Path(model_path).resolve()), local_files_only=True, trust_remote_code=False,
-        )
-    except (ImportError, OSError, RuntimeError, ValueError):
+    model_path = os.getenv("RAG_UIT_EMBEDDING_MODEL", "").strip()
+    if model_path:
+        if not Path(model_path).is_dir():
+            raise LocalSetupError("embedding_path_required")
+        model_name = str(Path(model_path).resolve())
+    else:
+        model_name = pipeline_index.resolve_embedding_model()
+    try:
+        embed_query = pipeline_index.build_embed_query(model_name)
+    except IndexNotReadyError:
         raise LocalSetupError("embedding_unavailable") from None
-    return Retriever.from_chroma(lambda query: model.encode(query).tolist())
+    return pipeline_index.open_pipeline_index(embed_query=embed_query)
 
 
 def _inline(text: str) -> str:

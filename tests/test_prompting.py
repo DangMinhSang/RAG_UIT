@@ -210,10 +210,8 @@ class SystemPromptTests(unittest.TestCase):
         self.assertIn('source_type là "forum"', SYSTEM_PROMPT)
         self.assertIn("display_author", SYSTEM_PROMPT)
         self.assertIn("author_role", SYSTEM_PROMPT)
-        self.assertIn(
-            "Theo giải đáp của thầy/cô [display_author] trên forum.uit.edu.vn ngày [published_date]: ...",
-            SYSTEM_PROMPT,
-        )
+        self.assertIn("vai trò Thầy cô / Cán bộ chỉ là suy luận từ tên tài khoản", SYSTEM_PROMPT)
+        self.assertIn("không thay thế văn bản UIT", SYSTEM_PROMPT)
         self.assertIn("theo chia sẻ cá nhân của [display_author]...", SYSTEM_PROMPT)
         self.assertIn("có thể tham khảo", SYSTEM_PROMPT)
         self.assertIn("không trình bày như quy định của trường", SYSTEM_PROMPT)

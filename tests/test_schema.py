@@ -69,13 +69,16 @@ class ClassifyForumAuthorTests(unittest.TestCase):
                     "display_author": name.strip(),
                 })
 
-    def test_unicode_digits_are_not_mssv(self):
-        for name in ("１２３４５６７", "١٢٣٤٥٦٧", "123456７"):
+    def test_unicode_decimal_names_are_masked_without_assigning_a_role(self):
+        for name in (
+            "１２３４５６７", "١٢٣٤٥٦٧", "123456７",
+            "Sinh viên (１２３４５６７)", "Sinh vie\u0302n (１２３４５６７)",
+        ):
             with self.subTest(name=name):
                 self.assertEqual(classify_forum_author(name), {
                     "author_role": "chua_ro",
                     "authority_level": "community",
-                    "display_author": name,
+                    "display_author": "Sinh viên (1234****)",
                 })
 
     def test_letter_detection_is_unicode_aware(self):
@@ -248,6 +251,17 @@ class ClassifySourceAuthorityTests(unittest.TestCase):
         ):
             with self.subTest(url=url):
                 self.assertEqual(source_url_host(url), expected)
+
+    def test_source_url_rejects_raw_unicode_hosts_and_oversized_urls(self):
+        prefix = "https://uit.edu.vn/"
+        max_url = prefix + "a" * (8192 - len(prefix))
+        self.assertEqual(source_url_host(max_url), "uit.edu.vn")
+        for url in ("https://tên.uit.edu.vn/quy-che", max_url + "a"):
+            with self.subTest(url=url[:40]):
+                self.assertIsNone(source_url_host(url))
+                self.assertEqual(classify_source_authority(source_type="web", source_url=url), "low")
+        self.assertEqual(source_url_host("https://uit.edu.vn/quy-chế"), "uit.edu.vn")
+        self.assertEqual(source_url_host("https://xn--tn-bja.uit.edu.vn/"), "xn--tn-bja.uit.edu.vn")
 
     def test_bracketed_literal_is_not_a_uit_dns_host(self):
         self.assertEqual(classify_source_authority(

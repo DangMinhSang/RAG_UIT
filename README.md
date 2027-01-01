@@ -34,12 +34,12 @@ Every source is classified into one of five authority levels:
 
 Forum roles are inferred from the account name, not verified identities:
 
-- A name made of 7–10 ASCII digits is treated as a student ID: role `sinh_vien`, authority `community`, display name `Sinh viên ({first 4 digits}****)`.
+- A name made of 7–10 ASCII digits is treated as a student ID: role `sinh_vien`, authority `community`, display name `Sinh viên ({first 4 digits}****)`. Unicode decimal variants are masked in author fields without inferring a student role. This is not a redaction pass over post text or URLs.
 - `system`, system-style aliases, and common placeholders such as `Guest` and `Thành viên` are untrusted: role `chua_ro`, authority `community`.
 - Other names containing letters are treated as likely teacher or staff accounts: role `giang_vien_can_bo`, authority `medium_high`.
 - Missing or unrecognized names stay at `community`; the fallback display name for an empty account name is `Thành viên`.
 
-Declared authority cannot override host or forum role classification. A malformed or non-HTTP(S) source URL is treated as `low`, not as evidence of an official source. Facebook authority assumes the index is curated to include only official UIT pages; the hostname alone does not verify page ownership.
+Declared authority cannot override host or forum role classification. Citation URLs require HTTP(S), an ASCII authority, and at most 8,192 characters. Rejected URLs are omitted from citations and do not establish official authority. The `high` and `medium` levels assume a curated index: a hostname does not verify that a document is an official regulation or that a Facebook page belongs to UIT.
 
 Chunk status is one of `active`, `archived`, or `superseded`. Legacy `current` maps to `active`. Normal questions retrieve only `active` chunks; year-specific and comparison questions also retrieve `archived` chunks. `superseded` chunks are never retrieved. `effective_year` is read only from metadata in the range 1900–2099 and is never inferred from `published_date`.
 
@@ -62,7 +62,7 @@ The mock dataset contains:
 
 1. The query is lowercased, converted to NFC, and normalized to single spaces. Whole-token acronyms listed in `app/uit_synonyms.json` are expanded in the query only. Vietnamese diacritics and punctuation are preserved.
 2. `plan_retrieval` detects explicit years and comparison cues. Normal questions search `active` chunks; questions about years or older versions also search `archived` chunks. An academic-year range such as `2025–2026` stays intact in each subquery and does not by itself imply a comparison.
-3. For each search, dense and sparse backends run in parallel, each returning up to 20 candidates. Results are merged by `chunk_id` with Reciprocal Rank Fusion (`k = 60`).
+3. For each search, dense and sparse backends run in parallel, each returning up to 20 candidates. Results are merged by `chunk_id` with Reciprocal Rank Fusion (`k = 60`). Lifecycle and year filtering operate on those candidates, so qualifying chunks ranked outside both top-20 lists can be missed.
 4. Status and effective-year filters run before reranking. An explicit year requires an exact `effective_year` match, so undated chunks never count as evidence for a specific year. Time cues such as `mới nhất`, `hiện tại`, `năm nay`, `học kỳ này`, or an explicit year add a small publication-date bonus before selecting up to 20 candidates for reranking.
 5. `BAAI/bge-reranker-v2-m3` scores each search in one batch. `retrieve()` returns at most 5 unique chunks sorted by descending `rerank_score`; only finite scores strictly above `min_score` qualify.
 6. Use `retrieve_by_year()` for comparisons. It returns up to 3 hits per detected year by default, including an empty result for any requested year without matching evidence. Flatten those groups in year order when passing hits to `generate()`; unlike the flat retrieval cutoff, this preserves each year's evidence.
@@ -98,7 +98,7 @@ Câu hỏi của sinh viên: {user_query}
 
 Only forum sources include the commenter line. Metadata, source text, and the question are XML-escaped. Explicit years use separate `<context>` blocks labeled `Năm: {year}`; chunks for other years are excluded. Each block can hold up to 3 sources within the global `max_hits` budget (default 5). Set `max_hits=3 * len(year_groups)` when you want to pass all default results from `retrieve_by_year()`.
 
-`generate(question, hits, llm=...)` renders the prompt and validates the model's JSON response with fields `answer`, `citations`, and `has_answer`. Citation metadata comes from the source chunk, not the model. Unknown `[n]` markers are removed; an answer with only unknown markers is rejected. An accepted answer needs `has_answer: true`, non-empty text, and at least one valid citation or marker. With no usable evidence the model is not called. A model abstention or malformed response also returns the fixed no-data text with no citations. Citation validation checks source indices; it does not prove every claim follows from the cited evidence.
+`generate(question, hits, llm=...)` renders the prompt and validates the model's JSON response with fields `answer`, `citations`, and `has_answer`. Citation metadata comes from the source chunk, not the model. Unknown `[n]` markers are removed; an answer with only unknown markers is rejected. An accepted answer needs `has_answer: true`, non-empty text, and at least one valid citation or marker. With no usable evidence the model is not called. A model abstention or malformed response also returns the fixed no-data text with no citations. The parser accepts one top-level JSON object, optionally wrapped in a single enclosing code fence, with a 65,536-character limit on the raw model output. Citation validation checks source indices; it does not prove every claim follows from the cited evidence.
 
 ## Qwen serving and fine-tuning
 

@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from itertools import islice
-from json import JSONDecoder, dumps
+from json import dumps, loads
 import re
 from typing import Any, Protocol
 from urllib.parse import urlparse
@@ -19,6 +19,7 @@ from shared.schema import (
     chunk_effective_year,
     classify_forum_author,
     classify_source_authority,
+    mask_forum_student_id,
     source_url_host,
 )
 
@@ -35,6 +36,8 @@ _SOURCE_TYPE_SUFFIXES = {"pdf", "docx", "doc", "html", "htm", "txt", "pptx", "xl
 _FACEBOOK_HOSTS = ("facebook.com", "fb.com")
 _FACEBOOK_SOURCE_TYPES = {"facebook", "facebook_post"}
 _MARKER = re.compile(r"\[([0-9]+)\]")
+_JSON_FENCE = re.compile(r"```(?:json)?[^\S\r\n]*\r?\n(.*)\r?\n```", re.IGNORECASE | re.DOTALL)
+_MAX_MODEL_OUTPUT_CHARS = 65536
 
 
 class LLM(Protocol):
@@ -146,10 +149,10 @@ def _forum_author_fields(metadata: Mapping[str, Any]) -> tuple[str, str, str]:
             return author["display_author"], author["author_role"], author["authority_level"]
     display = _clean(metadata.get("display_author")) or "Thành viên"
     folded = display.casefold()
-    student_id = re.fullmatch(r"([0-9]{7,10})|sinh viên \(([0-9]{7,10})\)", folded)
-    if student_id is not None:
-        digits = student_id[1] or student_id[2]
-        return f"Sinh viên ({digits[:4]}****)", "sinh_vien", "community"
+    masked = mask_forum_student_id(display)
+    if masked is not None:
+        ascii_id = re.fullmatch(r"[0-9]{7,10}|sinh viên \([0-9]{7,10}\)", folded)
+        return masked, "sinh_vien" if ascii_id else "chua_ro", "community"
     if re.fullmatch(r"sinh viên \([0-9]{4}\*{4}\)", folded):
         return display, "sinh_vien", "community"
     return display, "chua_ro", "community"
@@ -295,27 +298,37 @@ def build_prompt(
     return prompt
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 def _parse_json(raw: str) -> dict[str, Any] | None:
-    decoder = JSONDecoder()
-    best: dict[str, Any] | None = None
-    best_score = -1
-    # Decode from each opening brace, including objects in fences or prose.
-    for match in re.finditer(r"\{", raw):
-        try:
-            value, _ = decoder.raw_decode(raw, match.start())
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(value, dict):
-            continue
-        answer = value.get("answer")
-        has_answer = value.get("has_answer")
-        valid_answer = isinstance(answer, str) and bool(answer.strip())
-        if has_answer is not False and not (has_answer is True and valid_answer):
-            continue
-        score = 2 * valid_answer + isinstance(value.get("citations"), list)
-        if score > best_score:
-            best, best_score = value, score
-    return best
+    if len(raw) > _MAX_MODEL_OUTPUT_CHARS:
+        return None
+    text = raw.strip()
+    fence = _JSON_FENCE.fullmatch(text)
+    try:
+        value = loads(fence[1] if fence else text, object_pairs_hook=_unique_json_object,
+                      parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("has_answer"), bool):
+        return None
+    if value["has_answer"] is False:
+        return value
+    answer = value.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        return None
+    if "citations" in value and not isinstance(value["citations"], list):
+        return None
+    return value
 
 
 def _coerce_index(value: Any) -> int | None:

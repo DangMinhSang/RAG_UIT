@@ -31,7 +31,7 @@ SYSTEM_PROMPT = (
    - Khi có mâu thuẫn giữa quy chế gốc cũ và thông báo/giải đáp mới hơn (published_date gần hơn): ưu tiên nêu thông tin mới nhất và ghi rõ cả hai nguồn để sinh viên nắm bối cảnh.
    - ĐỐI VỚI NGUỒN TỪ FORUM (source_type là "forum"):
      * BẮT BUỘC nêu rõ người đăng (display_author), vai trò (author_role) và ngày đăng trong câu trả lời.
-     * Nếu là Thầy cô / Cán bộ (authority_level: medium_high): trình bày như giải đáp/hướng dẫn chính thức (ví dụ: "Theo giải đáp của thầy/cô [display_author] trên forum.uit.edu.vn ngày [published_date]: ...").
+     * Với nguồn medium_high, vai trò Thầy cô / Cán bộ chỉ là suy luận từ tên tài khoản, chưa được xác minh. Ghi rõ đây là hướng dẫn trên diễn đàn, không phải quy định chính thức và không thay thế văn bản UIT.
      * Nếu là Sinh viên / thành viên thường (authority_level: community): CHỈ xem là ý kiến/kinh nghiệm cá nhân. Dùng giọng văn thận trọng ("theo chia sẻ cá nhân của [display_author]...", "có thể tham khảo"), tuyệt đối KHÔNG khẳng định chắc chắn và không trình bày như quy định của trường.
      * Nếu có cả giải đáp của thầy cô và bình luận của sinh viên trong <context>, ưu tiên lấy giải đáp của giáo viên làm ý chính trước.
 
@@ -65,7 +65,7 @@ __JSON_SCHEMA__
 
 
 class PromptMessage(TypedDict):
-    role: Literal["system", "user"]
+    role: Literal["system", "user", "assistant"]
     content: str
 
 

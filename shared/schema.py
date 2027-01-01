@@ -37,21 +37,35 @@ _FORUM_PLACEHOLDERS = {
     "thành viên", "thanh vien", "khách", "khach", "khách vãng lai",
     "guest", "anonymous", "ẩn danh", "an danh", "member", "unknown",
 }
-_DNS_LABEL = re.compile(rb"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_MAX_SOURCE_URL_CHARS = 8192
+
+
+def mask_forum_student_id(name: str) -> str | None:
+    """Mask decimal student IDs in bare names or student display labels."""
+    match = re.fullmatch(
+        r"(\d{7,10})|sinh viên \((\d{7,10})\)", unicodedata.normalize("NFC", name), re.IGNORECASE
+    )
+    if match is None:
+        return None
+    digits = match[1] or match[2]
+    prefix = "".join(str(unicodedata.decimal(char)) for char in digits[:4])
+    return f"Sinh viên ({prefix}****)"
 
 
 def classify_forum_author(author_name: object) -> dict[str, str]:
     """Classify a forum.uit.edu.vn author by display name, not verified identity.
 
-    Mask 7–10 ASCII digits as an MSSV (student ID). System names and common
-    placeholders stay community; other names with letters suggest staff.
+    Mask 7–10 decimal digits for privacy, but infer student role only from a
+    bare ASCII ID. System names and placeholders stay community.
     """
     name = author_name.strip() if isinstance(author_name, str) else ""
-    if re.fullmatch(r"[0-9]{7,10}", name):
+    masked = mask_forum_student_id(name)
+    if masked is not None:
         return {
-            "author_role": "sinh_vien",
+            "author_role": "sinh_vien" if re.fullmatch(r"[0-9]{7,10}", name) else "chua_ro",
             "authority_level": "community",
-            "display_author": f"Sinh viên ({name[:4]}****)",
+            "display_author": masked,
         }
     key = " ".join(unicodedata.normalize("NFC", name.casefold()).split())
     untrusted = key in _FORUM_PLACEHOLDERS or re.match(r"system(?:[\W_]|$)", key)
@@ -128,16 +142,17 @@ def chunk_effective_year(chunk: Chunk) -> int | None:
 def source_url_host(url: str | None) -> str | None:
     """Return a normalized HTTP(S) host without its port, or ``None`` if unusable.
 
+    Require ASCII in the URL authority (use an ASCII A-label for an IDN).
     Keep brackets on IP literals so they cannot be mistaken for DNS names.
     """
-    if not isinstance(url, str) or not url or "\\" in url:
+    if not isinstance(url, str) or not 0 < len(url) <= _MAX_SOURCE_URL_CHARS or "\\" in url:
         return None
     # Reject characters the parser might silently strip.
     if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in url):
         return None
     try:
         parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https"):
+        if parsed.scheme not in ("http", "https") or not parsed.netloc.isascii():
             return None
         if parsed.username is not None or parsed.password is not None:
             return None
@@ -150,12 +165,12 @@ def source_url_host(url: str | None) -> str | None:
             if not re.fullmatch(r"\[[^\[\]]+\](?::[0-9]*)?", parsed.netloc):
                 return None
             return f"[{host}]"
-        dns_host = host.encode("idna").removesuffix(b".").lower()
+        dns_host = host.removesuffix(".")
     except ValueError:
         return None
-    if len(dns_host) > 253 or not all(_DNS_LABEL.fullmatch(label) for label in dns_host.split(b".")):
+    if len(dns_host) > 253 or not all(_DNS_LABEL.fullmatch(label) for label in dns_host.split(".")):
         return None
-    return dns_host.decode("ascii")
+    return dns_host
 
 
 def _is_forum_host(host: str) -> bool:

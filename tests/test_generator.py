@@ -189,6 +189,17 @@ class PromptFormattingTests(unittest.TestCase):
                 self.assertIn("authority_level: community", prompt)
                 self.assertIn(f"Người bình luận: {raw.strip()}", prompt)
 
+    def test_prompt_masks_unicode_decimal_ids_in_author_fields(self):
+        digits = "１９５２０００１"
+        for metadata in ({"author_name": digits}, {"display_author": f"Sinh viên ({digits})"}):
+            with self.subTest(field=next(iter(metadata))):
+                prompt = generator.build_prompt(
+                    "q", [hit("a", source_url="https://forum.uit.edu.vn/t/1", **metadata)]
+                )
+                self.assertIn("Người bình luận: Sinh viên (1952****)", prompt)
+                self.assertIn("authority_level: community", prompt)
+                self.assertNotIn(digits, prompt)
+
     def test_non_forum_source_ignores_embedded_author(self):
         prompt = generator.build_prompt(
             "q", [hit("a", source_url="https://example.com/x", author_name="19520001")]
@@ -478,26 +489,27 @@ class GenerationTests(unittest.TestCase):
                 self.assertFalse(result.has_answer)
                 self.assertEqual(result.citations, ())
 
-    def test_json_parser_prefers_expected_object_over_unrelated_brace(self):
-        payload = {"answer": "Học phí [1]", "citations": [{"index": 1}], "has_answer": True}
-        raw = f"Ví dụ {{không phải json}} rồi {json.dumps(payload)} hết"
-        result = generator.generate("q", [hit("a", title="T")], llm=FakeLLM(raw))
-        self.assertTrue(result.has_answer)
-        self.assertEqual(result.citations[0].index, 1)
-
-    def test_json_parser_prefers_complete_valid_object_over_partial_objects(self):
-        for partial in (
-            '{"example": {"citations": []}}',
-            '{"answer": "Partial [1]", "has_answer": true}',
-            '{"answer": 42, "citations": [], "has_answer": true}',
-            '{"answer": "Invalid [1]", "citations": [], "has_answer": "true"}',
-            '{"answer": " ", "citations": [], "has_answer": true}',
+    def test_rejects_responses_with_more_than_one_top_level_object_or_extra_text(self):
+        answer = '{"answer":"Có [1]","citations":[],"has_answer":true}'
+        for raw in (
+            f"Ghi chú: {answer}",
+            f"{answer}\nHết.",
+            f'{{"has_answer":false}} {answer}',
+            f'{{"example":{answer}}}',
+            f'```json\n{answer}\n```\n{answer}',
+            '{"answer":"Có [1]","has_answer":false,"has_answer":true}',
+            '{"answer":"Có [1]","citations":"bad","has_answer":true}',
         ):
-            with self.subTest(partial=partial):
-                payload = '{"answer": "Complete [1]", "citations": [], "has_answer": true}'
-                raw = f"Ghi chú {{không phải json}}: {partial}\n```json\n{payload}\n```\nHết."
+            with self.subTest(raw=raw):
                 result = generator.generate("q", [hit("a")], llm=FakeLLM(raw))
-                self.assertEqual(result.answer, "Complete [1]")
+                self.assertEqual((result.answer, result.citations, result.has_answer),
+                                 (NO_DATA_TEXT, (), False))
+
+    def test_rejects_oversized_model_output(self):
+        raw = json.dumps({"answer": "x" * 65536 + " [1]", "has_answer": True})
+        result = generator.generate("q", [hit("a")], llm=FakeLLM(raw))
+        self.assertEqual((result.answer, result.citations, result.has_answer),
+                         (NO_DATA_TEXT, (), False))
 
     def test_json_parser_returns_none_without_usable_answer_object(self):
         self.assertIsNone(generator._parse_json('{"citations": []} {"answer": 42}'))

@@ -74,7 +74,7 @@ class Part6IntegrationTests(unittest.TestCase):
         self.assertEqual((summary.hit_at_k, summary.mrr_at_k, summary.abstention_rate),
                          (1.0, 1.0, 0.0))
 
-    def test_chat_request_uses_qwen_default_and_preserves_training_roles(self):
+    def test_chat_request_uses_qwen_default_with_system_and_user_roles(self):
         question = "Năm 2026 được đăng ký tối đa bao nhiêu tín chỉ?"
         hits = self.retriever.retrieve(question)
         model_response = {

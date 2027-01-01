@@ -1,6 +1,5 @@
 # Core
 pydantic>=2.7
-python-dotenv>=1.0
 
 # Data pipeline
 pypdf>=4.2

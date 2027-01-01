@@ -1,4 +1,5 @@
 import sys
+import unicodedata
 import unittest
 from unittest.mock import patch
 
@@ -115,6 +116,12 @@ class AbstentionTests(unittest.TestCase):
         self.assertFalse(is_abstention("Học phí là 10 triệu.", no_answer_text="Xin lỗi, không rõ."))
         # Custom phrase does not disable built-in markers or default phrase.
         self.assertTrue(is_abstention(DEFAULT_NO_DATA_TEXT, no_answer_text="Xin lỗi, không rõ."))
+        self.assertTrue(is_abstention("Tôi không biết.", no_answer_text="Xin lỗi, không rõ."))
+
+    def test_custom_no_answer_text_normalizes_internal_punctuation(self):
+        for text in ("xin lỗi không rõ", "Xin lỗi—không rõ!", "Xin lỗi,không   rõ"):
+            with self.subTest(text=text):
+                self.assertTrue(is_abstention(text, no_answer_text="Xin lỗi, không rõ."))
 
     def test_abstention_markers_in_vietnamese(self):
         for text in (
@@ -126,6 +133,32 @@ class AbstentionTests(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertTrue(is_abstention(text))
+
+    def test_apostrophe_variants_in_english_marker(self):
+        for apostrophe in ("’", "‘", "ʼ", "＇"):
+            with self.subTest(apostrophe=apostrophe):
+                self.assertTrue(is_abstention(f"I don{apostrophe}t know the answer."))
+
+    def test_markers_start_abstaining_clauses(self):
+        for text in (
+            "Tôi đã kiểm tra. Không có thông tin về học bổng này.",
+            "The provided context does not contain information about this scholarship.",
+            unicodedata.normalize("NFD", "Xin lỗi, tôi không biết câu trả lời."),
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(is_abstention(text))
+
+    def test_markers_in_factual_clauses_do_not_abstain(self):
+        for text in (
+            "Học phí là 12 triệu đồng; cụm ‘không có thông tin’ chỉ áp dụng cho học bổng.",
+            'Cụm “Xin lỗi, tôi không biết” là ví dụ trên trang 3.',
+            '“Không có dữ liệu” là tiêu đề mục 2.',
+            "Mẫu đơn dành cho sinh viên chưa có thông tin đăng nhập nằm ở trang 4.",
+            "The old FAQ does not contain information about fees; the new FAQ lists them on page 4.",
+            "I don't knowledge-check applicants before they submit the form.",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(is_abstention(text))
 
     def test_normal_answer_is_not_abstention(self):
         for text in (
@@ -249,25 +282,33 @@ class EvaluateCasesTests(unittest.TestCase):
         self.assertAlmostEqual(evaluate_cases(cases).abstention_rate, 2.0 / 3.0)
         self.assertAlmostEqual(evaluate_abstention(cases), 2.0 / 3.0)
 
-    def test_abstention_uses_predicted_text_with_answered_flag(self):
-        cases = [
-            EvalCase(question="q1", relevant_ids=("a",), retrieved_ids=("a",), answered=True,
-                     predicted_answer="Học phí là 10 triệu."),
-            EvalCase(question="q2", relevant_ids=("a",), retrieved_ids=("a",), answered=False,
-                     predicted_answer="Học phí là 10 triệu."),
-            EvalCase(question="q3", relevant_ids=("a",), retrieved_ids=("a",), predicted_answer=None),
-            EvalCase(question="q4", relevant_ids=("a",), retrieved_ids=("a",), answered=False,
-                     predicted_answer=None),
-        ]
-        self.assertAlmostEqual(evaluate_cases(cases, no_answer_text="không rõ").abstention_rate, 0.75)
+    def test_explicit_answered_flag_overrides_prediction(self):
+        for answered, prediction, rate in (
+            (True, "Tôi không biết.", 0.0),
+            (False, "Trả lời.", 1.0),
+        ):
+            with self.subTest(answered=answered):
+                cases = [EvalCase(question="q", relevant_ids=(), answered=answered,
+                                  predicted_answer=prediction)]
+                self.assertEqual(evaluate_cases(cases).abstention_rate, rate)
+                self.assertEqual(evaluate_abstention(cases), rate)
+
+    def test_unspecified_answered_flag_infers_from_prediction(self):
+        for prediction, rate in (
+            ("Trả lời.", 0.0),
+            ("Tôi không biết.", 1.0),
+            ("  ", 1.0),
+            (None, 1.0),
+        ):
+            with self.subTest(prediction=prediction):
+                cases = [EvalCase(question="q", relevant_ids=(), predicted_answer=prediction)]
+                self.assertEqual(evaluate_cases(cases).abstention_rate, rate)
+                self.assertEqual(evaluate_abstention(cases), rate)
 
     def test_custom_no_answer_text_in_summary(self):
-        cases = [
-            EvalCase(question="q", relevant_ids=("a",), retrieved_ids=("a",),
-                     answered=False, predicted_answer="không rõ"),
-        ]
-        self.assertEqual(evaluate_cases(cases, no_answer_text="không rõ").abstention_rate, 1.0)
-        self.assertEqual(evaluate_cases(cases).abstention_rate, 1.0)  # answered=False wins
+        cases = [EvalCase(question="q", relevant_ids=("a",), predicted_answer="xin lỗi không rõ")]
+        self.assertEqual(evaluate_cases(cases, no_answer_text="Xin lỗi, không rõ.").abstention_rate, 1.0)
+        self.assertEqual(evaluate_cases(cases).abstention_rate, 0.0)
 
     def test_evaluate_abstention_matches_summary(self):
         cases = [
@@ -304,7 +345,7 @@ class EvaluateCasesTests(unittest.TestCase):
     def test_case_defaults(self):
         case = EvalCase(question="q", relevant_ids=("a",))
         self.assertEqual(case.retrieved_ids, ())
-        self.assertFalse(case.answered)
+        self.assertIsNone(case.answered)
         self.assertTrue(case.expected_answerable)
         self.assertIsNone(case.predicted_answer)
 

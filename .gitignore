@@ -1,11 +1,15 @@
-# Data files (heavy) - keep only placeholder
+# Local and crawled data - keep placeholder and mock fixture
 data/*
+*.jsonl
 !data/.gitkeep
 !data/mock_chunks.jsonl
 
-# Env / secrets
+# Env / secrets / cookies
 .env
 .env.*
+**/.streamlit/secrets.toml
+cookies.txt
+*.cookies
 
 # Python
 __pycache__/
@@ -14,9 +18,14 @@ __pycache__/
 .venv/
 venv/
 
-# Vector DB
-chroma_db/
-chroma/
+# Local databases
+chroma*/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 
 # IDE / OS
 .vscode/
@@ -25,4 +34,5 @@ chroma/
 Thumbs.db
 
 # Logs
+logs/
 *.log

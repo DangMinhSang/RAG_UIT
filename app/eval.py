@@ -7,6 +7,7 @@ third-party dependencies; the default no-answer phrase is taken from
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -67,11 +68,42 @@ def _resolve_no_data_text() -> str:
 DEFAULT_NO_DATA_TEXT = _resolve_no_data_text()
 
 
+_APOSTROPHES = str.maketrans(dict.fromkeys("’‘‛ʼ＇", "'"))
+_QUOTED_TEXT = re.compile(
+    r'"[^"\n]*"|“[^”\n]*”|«[^»\n]*»'
+    r"|(?<!\w)'(?:[^'\n]|(?<=\w)'(?=\w))*'(?!\w)"
+)
+_CLAUSE_BREAKS = re.compile(r"[.!?;,\r\n…]+")
+_CLAUSE_MARKER = re.compile(
+    r"(?:(?:hiện tại|hiện giờ|rất tiếc(?: là)?|xin lỗi|currently|unfortunately|sorry) )?"
+    r"(?:(?:tôi|mình|chúng tôi|dữ liệu hiện có|nguồn dữ liệu|"
+    r"i(?: am|'m)?|we|(?:the )?(?:provided |available )?(?:context|sources?)) )?"
+    rf"(?:{'|'.join(map(re.escape, ABSTENTION_MARKERS))})\b"
+)
+
+
 def _normalize_text(text: str) -> str:
-    """Case/whitespace/punctuation-insensitive form used only for abstention."""
-    normalized = unicodedata.normalize("NFC", text).casefold()
-    normalized = " ".join(normalized.split())
-    return normalized.strip(" .,!?;:\"'()[]{}")
+    """Normalize spelling for matching while preserving clause boundaries."""
+    return unicodedata.normalize("NFC", text).casefold().translate(_APOSTROPHES)
+
+
+def _phrase_key(normalized: str) -> str:
+    without_punctuation = "".join(
+        " " if unicodedata.category(char).startswith("P") else char for char in normalized
+    )
+    return " ".join(without_punctuation.split())
+
+
+def _has_abstention_marker(normalized: str) -> bool:
+    # Unwrap a standalone quoted answer; mask quotes embedded in a longer answer.
+    text = normalized.strip().rstrip(".!?…").rstrip()
+    if _QUOTED_TEXT.fullmatch(text):
+        text = text[1:-1]
+    unquoted = _QUOTED_TEXT.sub('"', text)
+    return any(
+        _CLAUSE_MARKER.match(" ".join(clause.lstrip(" \t([{").split()))
+        for clause in _CLAUSE_BREAKS.split(unquoted)
+    )
 
 
 def _normalize_id(value: str) -> str:
@@ -133,8 +165,8 @@ def is_abstention(
 
     An explicit ``answered`` flag wins: ``False`` abstains, ``True`` does not.
     When ``answered`` is ``None``, ``None``/blank text counts as abstention, as
-    does text equal to the configured no-answer phrase or containing a known
-    abstention marker.
+    does text matching the configured no-answer phrase or a clause starting
+    with a known abstention marker, optionally after introductory words.
     """
     if answered is False:
         return True
@@ -145,16 +177,16 @@ def is_abstention(
     if not isinstance(predicted_answer, str):
         predicted_answer = str(predicted_answer)
     normalized = _normalize_text(predicted_answer)
-    if not normalized:
+    key = _phrase_key(normalized)
+    if not key:
         return True
-    phrase = _normalize_text(no_answer_text) if no_answer_text else ""
-    default_phrase = _normalize_text(DEFAULT_NO_DATA_TEXT)
-    if normalized in {p for p in (phrase, default_phrase) if p}:
+    if any(
+        key == _phrase_key(_normalize_text(phrase))
+        for phrase in (no_answer_text, DEFAULT_NO_DATA_TEXT)
+        if phrase
+    ):
         return True
-    for marker in ABSTENTION_MARKERS:
-        if _normalize_text(marker) in normalized:
-            return True
-    return False
+    return _has_abstention_marker(normalized)
 
 
 def abstention_rate(
@@ -185,7 +217,7 @@ class EvalCase:
     question: str
     relevant_ids: tuple[str, ...]          # expected source/chunk ids
     retrieved_ids: tuple[str, ...] = ()    # ranked retrieval IDs (best first)
-    answered: bool = False                 # did system produce an answer?
+    answered: bool | None = None           # explicit flag; None infers from text
     expected_answerable: bool = True       # gold: should system answer?
     predicted_answer: str | None = None    # optional generated answer
 

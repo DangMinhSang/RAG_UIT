@@ -1,17 +1,22 @@
 # Core
 pydantic>=2.7
+python-dotenv>=1.0
+pyyaml>=6.0
 
-# Data pipeline
-pypdf>=4.2
-python-docx>=1.1
+# Data pipeline – parsing
+pymupdf>=1.24          # fitz – PDF text layer
+pymupdf4llm>=0.0.10    # PDF → Markdown (keeps tables)
+pytesseract>=0.3.10    # OCR scanned PDFs (requires Tesseract + vie tessdata)
 beautifulsoup4>=4.12
+lxml>=5.0
 requests>=2.32
+tqdm>=4.66
+
+# Data pipeline – index
 sentence-transformers>=5.7
-
-# Vector DB
+torch>=2.2             # CPU build is enough; CUDA optional for faster embedding
 chromadb>=0.5
-
-# Retrieval
+qdrant-client>=1.9     # optional – only when VECTOR_DB_TYPE=qdrant
 rank-bm25>=0.2.2
 
 # App

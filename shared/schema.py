@@ -1,12 +1,20 @@
-"""Shared chunk contract and source-authority rules for UIT RAG retrieval."""
+"""Shared chunk contract and source-authority rules for UIT RAG retrieval.
+
+The retrieval layer uses a lenient immutable :class:`Chunk` dataclass. The
+offline pipeline validates records against the strict Pydantic contract via
+``Chunk.model_validate`` / strict keyword construction and serializes with
+``Chunk.model_dump()``.
+"""
 
 from __future__ import annotations
 
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from datetime import date
+from typing import Any, Literal, Mapping
 from urllib.parse import urlparse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class IndexNotReadyError(RuntimeError):
@@ -236,12 +244,251 @@ def classify_source_authority(
     return normalize_authority(declared) or "low"
 
 
-@dataclass(frozen=True, slots=True)
+SourceType = Literal["pdf", "web", "facebook"]
+
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+CHUNK_ID_RE = re.compile(r"^[0-9a-f]{16,64}$")
+
+#: Known metadata keys (documentation only – ``metadata`` is an open dict).
+KNOWN_METADATA_KEYS = (
+    "doc_id",
+    "chunk_index",
+    "chunk_total",
+    "so_quyet_dinh",
+    "chuong",
+    "dieu",
+    "khoan",
+    "author",
+    "platform",
+    "video_id",
+    "post_id",
+    "page",
+    "portal",
+    "source_file",
+    "has_table",
+    "token_count",
+    "content_hash",
+)
+
+
+def is_nfc(text: str) -> bool:
+    """Return True when *text* is already in Unicode NFC form."""
+    return text == unicodedata.normalize("NFC", text)
+
+
+def is_valid_iso_date(value: str) -> bool:
+    """Return True when *value* is an empty string or a real ``YYYY-MM-DD`` date."""
+    if value == "":
+        return True
+    if not DATE_RE.match(value):
+        return False
+    try:
+        y, m, d = (int(x) for x in value.split("-"))
+        date(y, m, d)
+        return True
+    except Exception:
+        return False
+
+
+class _ChunkContract(BaseModel):
+    """Strict Pydantic v2 schema for one line of the offline pipeline."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+
+    chunk_id: str = Field(..., description="Stable hash (hex) of source_url + chunk_index - used for incremental upsert.")
+    text: str = Field(..., min_length=1, description="Chunk text, including the Context Injection prefix.")
+    source_type: Literal["pdf", "web", "facebook"] = Field(..., description='"pdf" | "web" | "facebook"')
+    source_url: str = Field(..., min_length=8, description="Canonical URL of the source document")
+    title: str = Field(..., min_length=1, description="Document title")
+    published_date: str = Field("", description="ISO date YYYY-MM-DD, or '' when unknown")
+    category: str = Field("", description="Top-level topic category, e.g. 'Quy che - Van ban'")
+    metadata: dict[str, Any] = Field(default_factory=dict, description="Extra chunk metadata")
+
+    @field_validator("chunk_id")
+    @classmethod
+    def _check_chunk_id(cls, v: str) -> str:
+        if not CHUNK_ID_RE.match(v):
+            raise ValueError(f"chunk_id must be 16-64 lowercase hex chars, got {v!r}")
+        return v
+
+    @field_validator("source_url")
+    @classmethod
+    def _check_url(cls, v: str) -> str:
+        if not v.startswith(("http://", "https://")):
+            raise ValueError(f"source_url must start with http(s)://, got {v!r}")
+        parts = urlparse(v)
+        if not parts.netloc:
+            raise ValueError(f"source_url must include a host, got {v!r}")
+        return v
+
+    @field_validator("published_date")
+    @classmethod
+    def _check_date(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not is_valid_iso_date(v):
+            raise ValueError(f"published_date must be '' or YYYY-MM-DD, got {v!r}")
+        return v
+
+    @field_validator("text", "title", "category")
+    @classmethod
+    def _check_nfc(cls, v: str) -> str:
+        if not is_nfc(v):
+            return unicodedata.normalize("NFC", v)
+        return v
+
+    @field_validator("metadata")
+    @classmethod
+    def _check_metadata(cls, v: dict[str, Any]) -> dict[str, Any]:
+        import json
+        try:
+            json.dumps(v, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"metadata is not JSON-serialisable: {exc}") from exc
+        return v
+
+
+_ChunkContract.model_rebuild()
+
+#: Fully-qualified collection name used by the dense vector store.
+COLLECTION_NAME_DEFAULT = "uit_rag"
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class Chunk:
-    """Immutable retrieval chunk; positional order kept for backward compatibility."""
+    """Immutable retrieval chunk with a strict pipeline validation bridge.
+
+    Positional construction keeps the historical five fields:
+    ``(chunk_id, text, status, published_date, metadata)``. Supplying any
+    pipeline-only keyword field (``source_type``, ``source_url``, ``title``,
+    or a non-empty ``category``) switches to strict validation and raises
+    ``pydantic.ValidationError`` on invalid data. ``Chunk.model_validate()``
+    always validates strictly and ``model_dump()`` returns the pipeline JSON.
+    """
 
     chunk_id: str
     text: str
     status: str = "active"
     published_date: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    source_type: str | None = None
+    source_url: str | None = None
+    title: str | None = None
+    category: str = ""
+
+    def __init__(
+        self,
+        chunk_id: str,
+        text: str,
+        status: str = "active",
+        published_date: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        *,
+        source_type: str | None = None,
+        source_url: str | None = None,
+        title: str | None = None,
+        category: str = "",
+    ) -> None:
+        strict = (
+            source_type is not None
+            or source_url is not None
+            or title is not None
+            or category != ""
+        )
+        if strict:
+            contract = _ChunkContract(
+                chunk_id=chunk_id,
+                text=text,
+                source_type=source_type,
+                source_url=source_url,
+                title=title,
+                published_date="" if published_date is None else published_date,
+                category=category,
+                metadata={} if metadata is None else dict(metadata),
+            )
+            object.__setattr__(self, "chunk_id", contract.chunk_id)
+            object.__setattr__(self, "text", contract.text)
+            object.__setattr__(self, "status", status)
+            object.__setattr__(self, "published_date", contract.published_date)
+            object.__setattr__(self, "metadata", contract.metadata)
+            object.__setattr__(self, "source_type", contract.source_type)
+            object.__setattr__(self, "source_url", contract.source_url)
+            object.__setattr__(self, "title", contract.title)
+            object.__setattr__(self, "category", contract.category)
+            return
+        object.__setattr__(self, "chunk_id", chunk_id)
+        object.__setattr__(self, "text", text)
+        object.__setattr__(self, "status", status)
+        object.__setattr__(self, "published_date", published_date)
+        object.__setattr__(self, "metadata", {} if metadata is None else metadata)
+        object.__setattr__(self, "source_type", None)
+        object.__setattr__(self, "source_url", None)
+        object.__setattr__(self, "title", None)
+        object.__setattr__(self, "category", "")
+
+    @classmethod
+    def model_validate(cls, obj: Any) -> "Chunk":
+        """Validate a pipeline mapping strictly; returns a :class:`Chunk`."""
+        if isinstance(obj, Chunk):
+            data = {
+                "chunk_id": obj.chunk_id,
+                "text": obj.text,
+                "source_type": obj.source_type,
+                "source_url": obj.source_url,
+                "title": obj.title,
+                "published_date": "" if obj.published_date is None else obj.published_date,
+                "category": obj.category,
+                "metadata": dict(obj.metadata) if isinstance(obj.metadata, Mapping) else obj.metadata,
+            }
+        else:
+            data = obj
+        contract = _ChunkContract.model_validate(data)
+        return cls(
+            chunk_id=contract.chunk_id,
+            text=contract.text,
+            status="active",
+            published_date=contract.published_date,
+            metadata=contract.metadata,
+            source_type=contract.source_type,
+            source_url=contract.source_url,
+            title=contract.title,
+            category=contract.category,
+        )
+
+    def model_dump(self) -> dict[str, Any]:
+        """Serialize in the pipeline JSON field order."""
+        metadata = dict(self.metadata) if isinstance(self.metadata, Mapping) else self.metadata
+        return {
+            "chunk_id": self.chunk_id,
+            "text": self.text,
+            "source_type": self.source_type,
+            "source_url": self.source_url,
+            "title": self.title,
+            "published_date": "" if self.published_date is None else self.published_date,
+            "category": self.category,
+            "metadata": metadata,
+        }
+
+
+__all__ = [
+    "AUTHORITY_LEVELS",
+    "AUTHORITY_ORDER",
+    "CHUNK_ID_RE",
+    "COLLECTION_NAME_DEFAULT",
+    "Chunk",
+    "DATE_RE",
+    "IndexNotReadyError",
+    "KNOWN_METADATA_KEYS",
+    "SOURCE_STATUSES",
+    "SourceType",
+    "chunk_effective_year",
+    "chunk_status",
+    "classify_forum_author",
+    "classify_source_authority",
+    "is_nfc",
+    "is_valid_iso_date",
+    "mask_forum_student_id",
+    "normalize_authority",
+    "normalize_status",
+    "resolve_chunk_status",
+    "source_url_host",
+]

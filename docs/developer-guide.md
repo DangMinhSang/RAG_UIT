@@ -88,6 +88,22 @@ Build training inputs with `app.generator.build_prompt()` and `app.prompting.spl
 
 [`app/eval.py`](../app/eval.py) reports `Hit@K` and `MRR@K` against relevant chunk IDs, and `Abstention Rate` across evaluation cases. Track accuracy and citation support separately: better retrieval scores do not guarantee better answers.
 
+## Offline data pipeline
+
+The offline pipeline under `data_pipeline/` prepares chunks and indexes for the retrieval layer:
+
+| Stage | Command | Output |
+| --- | --- | --- |
+| Parse sources | `python -X utf8 -m data_pipeline.parsers.run_all` | `data/interim/` |
+| Chunk | `python -X utf8 -m data_pipeline.chunking` | `data/processed/chunks.jsonl` |
+| Validate | `python -X utf8 -m data_pipeline.validate_chunks` | validation report and sample chunks |
+| Build index | `python -X utf8 -m data_pipeline.build_index` | `data/vector_store/` and `data/bm25_index.pkl` |
+| Package handover | `python -X utf8 scripts/package_bundle.py` | `deliverables/` bundle |
+
+Paths, embedding settings, OCR settings, and chunking thresholds come from optional `.env` values documented in [`.env.example`](../.env.example). `SOURCE_DATA_DIR` points at the read-only collected corpus and is never modified. The pipeline uses the strict `Chunk` contract exposed by [`shared/schema.py`](../shared/schema.py): `Chunk.model_validate()` validates JSONL records and `Chunk.model_dump()` serializes the pipeline field order. The retrieval `Chunk` dataclass keeps working for positional construction, including strict validation when pipeline-only keyword fields are supplied.
+
+`data_pipeline.build_index` exposes the offline dense/BM25 builders (`build_dense`, `build_bm25`, `tokenize_vi`) alongside the mock-friendly `build_index()` API described above. Offline flags include `--no-dense`, `--no-bm25`, `--limit N`, `--recreate`, `--batch-size N`, and `--test-tokenizer`. `chromadb`, `rank_bm25`, and embedding model weights are imported or loaded only when the corresponding command runs, so unit tests do not need those dependencies or network access.
+
 ## Repository boundaries
 
-Keep crawled content, crawler code, logs, prepared indexes, model checkpoints, and credentials out of commits. [`shared/schema.py`](../shared/schema.py) defines chunk metadata; [`shared/config.py`](../shared/config.py) defines LLM settings. The offline test suite uses synthetic fixtures only.
+Keep crawled content, crawler code, logs, prepared indexes, model checkpoints, and credentials out of commits. [`shared/schema.py`](../shared/schema.py) defines chunk metadata; [`shared/config.py`](../shared/config.py) defines LLM settings. `.env` is ignored; `.env.example` documents safe defaults only. The offline test suite uses synthetic fixtures only.

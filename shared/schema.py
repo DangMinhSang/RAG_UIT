@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 from urllib.parse import urlparse
@@ -32,29 +33,29 @@ _FORUM_HOST = "forum.uit.edu.vn"
 _UIT_DOMAIN = "uit.edu.vn"
 _FACEBOOK_HOSTS = ("facebook.com", "fb.com")
 _FACEBOOK_SOURCE_TYPES = {"facebook", "facebook_post"}
+_FORUM_PLACEHOLDERS = {
+    "thành viên", "thanh vien", "khách", "khach", "khách vãng lai",
+    "guest", "anonymous", "ẩn danh", "an danh", "member", "unknown",
+}
+_DNS_LABEL = re.compile(rb"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
-def classify_forum_author(author_name: str) -> dict[str, str]:
-    """Classify a forum.uit.edu.vn author by display name.
+def classify_forum_author(author_name: object) -> dict[str, str]:
+    """Classify a forum.uit.edu.vn author by display name, not verified identity.
 
-    Numeric names of 7-10 digits look like MSSV (student IDs): masked, community.
-    Names containing letters are assumed to be lecturers/staff: medium_high.
-    Anything else is unknown role: community.
+    Mask 7–10 ASCII digits as an MSSV (student ID). System names and common
+    placeholders stay community; other names with letters suggest staff.
     """
-    name = (author_name or "").strip()
-    if name.casefold() == "system":
-        return {
-            "author_role": "chua_ro",
-            "authority_level": "community",
-            "display_author": name,
-        }
-    if re.fullmatch(r"\d{7,10}", name):
+    name = author_name.strip() if isinstance(author_name, str) else ""
+    if re.fullmatch(r"[0-9]{7,10}", name):
         return {
             "author_role": "sinh_vien",
             "authority_level": "community",
             "display_author": f"Sinh viên ({name[:4]}****)",
         }
-    if re.search(r"[a-zA-ZÀ-ỹ]", name):
+    key = " ".join(unicodedata.normalize("NFC", name.casefold()).split())
+    untrusted = key in _FORUM_PLACEHOLDERS or re.match(r"system(?:[\W_]|$)", key)
+    if not untrusted and any(ch.isalpha() for ch in name):
         return {
             "author_role": "giang_vien_can_bo",
             "authority_level": "medium_high",
@@ -86,12 +87,16 @@ def normalize_status(value: Any) -> str:
 
 
 def chunk_status(chunk: Chunk) -> str:
-    """Normalized status of a chunk, falling back to ``metadata["status"]``."""
-    raw: Any = chunk.status
-    if not isinstance(raw, str) or not raw.strip():
-        metadata = chunk.metadata
-        raw = metadata.get("status") if isinstance(metadata, Mapping) else None
-    return normalize_status(raw)
+    """Use a non-default top-level status first (including legacy ``current``).
+
+    An empty or default ``active`` top-level status lets metadata supply a
+    different status. Missing or empty metadata status normalizes to ``active``.
+    """
+    raw = chunk.status
+    if isinstance(raw, str) and raw.strip().lower() not in ("", "active"):
+        return normalize_status(raw)
+    metadata = chunk.metadata
+    return normalize_status(metadata.get("status") if isinstance(metadata, Mapping) else None)
 
 
 def chunk_effective_year(chunk: Chunk) -> int | None:
@@ -107,32 +112,50 @@ def chunk_effective_year(chunk: Chunk) -> int | None:
         return None
     if isinstance(value, int):
         year = value
-    elif isinstance(value, str) and re.fullmatch(r"\s*\d+\s*", value):
-        year = int(value)
+    elif isinstance(value, str):
+        digits = value.strip()
+        if not re.fullmatch(r"[0-9]+", digits):
+            return None
+        digits = digits.lstrip("0")
+        if len(digits) != 4:
+            return None
+        year = int(digits)
     else:
         return None
     return year if 1900 <= year <= 2099 else None
 
 
-def _url_host(url: str | None) -> str | None:
-    """Hostname of an http(s) URL, lowercased and port-free; ``None`` if unusable."""
-    if not isinstance(url, str):
+def source_url_host(url: str | None) -> str | None:
+    """Return a normalized HTTP(S) host without its port, or ``None`` if unusable.
+
+    Keep brackets on IP literals so they cannot be mistaken for DNS names.
+    """
+    if not isinstance(url, str) or not url or "\\" in url:
         return None
-    url = url.strip()
-    if not url or "\\" in url or "@" in url or any(ch.isspace() for ch in url):
+    # Reject characters the parser might silently strip.
+    if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in url):
         return None
     try:
         parsed = urlparse(url)
-        if parsed.scheme.lower() not in ("http", "https"):
+        if parsed.scheme not in ("http", "https"):
             return None
         if parsed.username is not None or parsed.password is not None:
             return None
         host = parsed.hostname
+        if not host:
+            return None
+        _ = parsed.port  # Access validates port syntax and range.
+        if "[" in parsed.netloc or "]" in parsed.netloc:
+            # Older Python versions accept stray text around a bracketed host.
+            if not re.fullmatch(r"\[[^\[\]]+\](?::[0-9]*)?", parsed.netloc):
+                return None
+            return f"[{host}]"
+        dns_host = host.encode("idna").removesuffix(b".").lower()
     except ValueError:
         return None
-    if not host:
+    if len(dns_host) > 253 or not all(_DNS_LABEL.fullmatch(label) for label in dns_host.split(b".")):
         return None
-    return host.rstrip(".").lower()
+    return dns_host.decode("ascii")
 
 
 def _is_forum_host(host: str) -> bool:
@@ -147,12 +170,6 @@ def _is_facebook_host(host: str) -> bool:
     return any(host == fb or host.endswith("." + fb) for fb in _FACEBOOK_HOSTS)
 
 
-def _forum_authority(author_name: str | None, declared: str | None) -> str:
-    if isinstance(author_name, str) and author_name.strip():
-        return classify_forum_author(author_name)["authority_level"]
-    return normalize_authority(declared) or "community"
-
-
 def classify_source_authority(
     *,
     source_type: str | None,
@@ -161,23 +178,19 @@ def classify_source_authority(
     author_name: str | None = None,
     declared: str | None = None,
 ) -> str:
-    """Classify source authority from URL, source type, author role and declared value.
+    """Classify by URL first, then by type if ``source_url`` is ``None``.
 
-    Rules (highest confidence first):
-    - ``high``: official UIT documents/regulations on ``*.uit.edu.vn`` (PDF, daa, ctsv, student).
-    - ``medium_high``: teacher/staff posts/comments on ``forum.uit.edu.vn``.
-    - ``medium``: official UIT/department Facebook announcements.
-    - ``low``: secondary websites, blogs, reference guides, unknown hosts/no URL.
-    - ``community``: student/unknown-role authors on ``forum.uit.edu.vn``.
-
-    A valid ``declared`` level is honored only when URL/source type/author cannot
-    determine a level (e.g. a forum student is never overridden to ``high``).
+    Forum authority always comes from its author. Other UIT hosts are ``high``,
+    Facebook hosts are ``medium``, and other hosts or invalid URLs are ``low``.
+    A valid ``declared`` level is used only without a URL and for types other
+    than forum or Facebook.
     """
-    host = _url_host(source_url)
-
-    if host is not None:
+    if source_url is not None:
+        host = source_url_host(source_url)
+        if host is None:
+            return "low"
         if _is_forum_host(host):
-            return _forum_authority(author_name, declared)
+            return classify_forum_author(author_name)["authority_level"]
         if _is_uit_official_host(host):
             return "high"
         if _is_facebook_host(host):
@@ -186,7 +199,7 @@ def classify_source_authority(
 
     kind = source_type.strip().lower() if isinstance(source_type, str) else ""
     if kind == "forum":
-        return _forum_authority(author_name, declared)
+        return classify_forum_author(author_name)["authority_level"]
     if kind in _FACEBOOK_SOURCE_TYPES:
         return "medium"
     return normalize_authority(declared) or "low"

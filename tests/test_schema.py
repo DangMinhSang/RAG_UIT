@@ -13,6 +13,7 @@ from shared.schema import (
     classify_source_authority,
     normalize_authority,
     normalize_status,
+    source_url_host,
 )
 
 
@@ -50,12 +51,46 @@ class ClassifyForumAuthorTests(unittest.TestCase):
         self.assertEqual(classify_forum_author("   ***   ")["author_role"], "chua_ro")
 
     def test_system_username_is_untrusted_unknown(self):
-        for name in ("system", " SYSTEM ", "System"):
-            self.assertEqual(classify_forum_author(name), {
-                "author_role": "chua_ro",
-                "authority_level": "community",
-                "display_author": name.strip(),
-            })
+        for name in ("system", " SYSTEM ", "System", "system admin", "SYSTEM_notices"):
+            with self.subTest(name=name):
+                self.assertEqual(classify_forum_author(name), {
+                    "author_role": "chua_ro",
+                    "authority_level": "community",
+                    "display_author": name.strip(),
+                })
+
+    def test_placeholder_names_are_untrusted(self):
+        for name in ("Thành viên", "Khách", "Guest", "Anonymous", "Ẩn danh", " THÀNH  VIÊN ",
+                     "Kha\u0301ch", "Member"):
+            with self.subTest(name=name):
+                self.assertEqual(classify_forum_author(name), {
+                    "author_role": "chua_ro",
+                    "authority_level": "community",
+                    "display_author": name.strip(),
+                })
+
+    def test_unicode_digits_are_not_mssv(self):
+        for name in ("１２３４５６７", "١٢٣٤٥٦٧", "123456７"):
+            with self.subTest(name=name):
+                self.assertEqual(classify_forum_author(name), {
+                    "author_role": "chua_ro",
+                    "authority_level": "community",
+                    "display_author": name,
+                })
+
+    def test_letter_detection_is_unicode_aware(self):
+        self.assertEqual(classify_forum_author("李明")["author_role"], "giang_vien_can_bo")
+        self.assertEqual(classify_forum_author("李明")["authority_level"], "medium_high")
+        self.assertEqual(classify_forum_author("×÷")["author_role"], "chua_ro")
+
+    def test_non_string_name_uses_fallback(self):
+        for name in (1234567, b"Guest", ["Nguyễn Văn A"]):
+            with self.subTest(name=name):
+                self.assertEqual(classify_forum_author(name), {
+                    "author_role": "chua_ro",
+                    "authority_level": "community",
+                    "display_author": "Thành viên",
+                })
 
 
 class ConstantsAndNormalizersTests(unittest.TestCase):
@@ -106,6 +141,19 @@ class ChunkHelperTests(unittest.TestCase):
         self.assertEqual(chunk_status(Chunk("a", "t", "   ", None, {"status": "superseded"})), "superseded")
         self.assertEqual(chunk_status(Chunk("a", "t", "", None, {})), "active")
 
+    def test_metadata_status_overrides_default_active(self):
+        for metadata_status, expected in ((" Superseded ", "superseded"), ("archived", "archived"),
+                                          ("current", "active"), (" ", "active"), (1, "active")):
+            with self.subTest(metadata_status=metadata_status):
+                chunk = Chunk("a", "t", metadata={"status": metadata_status})
+                self.assertEqual(chunk_status(chunk), expected)
+
+    def test_nondefault_top_level_status_takes_precedence(self):
+        for status, expected in (("superseded", "superseded"), ("current", "active")):
+            with self.subTest(status=status):
+                chunk = Chunk("a", "t", status, metadata={"status": "archived"})
+                self.assertEqual(chunk_status(chunk), expected)
+
     def test_chunk_effective_year(self):
         self.assertEqual(chunk_effective_year(Chunk("a", "t", metadata={"effective_year": 2026})), 2026)
         self.assertEqual(chunk_effective_year(Chunk("a", "t", metadata={"effective_year": " 2025 "})), 2025)
@@ -115,6 +163,19 @@ class ChunkHelperTests(unittest.TestCase):
         self.assertEqual(chunk_effective_year(Chunk("a", "t", metadata={"effective_year": True})), None)
         self.assertEqual(chunk_effective_year(Chunk("a", "t", metadata={"effective_year": 2026.0})), None)
         self.assertEqual(chunk_effective_year(Chunk("a", "t", metadata={"published_date": "2026-01-01"})), None)
+
+    def test_effective_year_requires_ascii_digits(self):
+        for value in ("２０２６", "٢٠٢٦", "202６", "+2026", "2_026"):
+            with self.subTest(value=value):
+                chunk = Chunk("a", "t", metadata={"effective_year": value})
+                self.assertIsNone(chunk_effective_year(chunk))
+
+    def test_effective_year_accepts_endpoints_and_leading_zeros(self):
+        for value, expected in ((1900, 1900), ("\t2099 ", 2099), ("0002026", 2026),
+                                ("0" * 5000 + "2026", 2026), ("9" * 5000, None)):
+            with self.subTest(value=value[:20] if isinstance(value, str) else value):
+                chunk = Chunk("a", "t", metadata={"effective_year": value})
+                self.assertEqual(chunk_effective_year(chunk), expected)
 
     def test_index_not_ready_error_is_runtime_error(self):
         self.assertTrue(issubclass(IndexNotReadyError, RuntimeError))
@@ -150,6 +211,56 @@ class ClassifySourceAuthorityTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertEqual(classify_source_authority(source_type="web", source_url=url), "low")
 
+    def test_invalid_supplied_url_does_not_fall_back(self):
+        urls = (
+            "http://[",
+            "https://[::1]bad/contact",
+            "https://bad[::1]/contact",
+            "https://user:pass@uit.edu.vn/contact",
+            "https://@uit.edu.vn/contact",
+            "https://uit.edu.vn\\contact",
+            "https://uit.edu.vn/with space",
+            " https://uit.edu.vn/contact",
+            "https://uit.edu.vn/contact\n",
+            "ftp://uit.edu.vn/contact",
+            "https:///contact",
+            "https://uit.edu.vn:notaport/contact",
+            "https://uit.edu.vn:65536/contact",
+            "https://.uit.edu.vn/contact",
+            "https://bad!.uit.edu.vn/contact",
+            "\x00https://uit.edu.vn/contact",
+            " ",
+            "",
+        )
+        for url in urls:
+            for kind in ("web", "forum", "facebook"):
+                with self.subTest(url=url, kind=kind):
+                    self.assertEqual(classify_source_authority(
+                        source_type=kind, source_url=url, author_name="Nguyễn Văn A", declared="high",
+                    ), "low")
+
+    def test_source_url_host_normalizes_dns_but_keeps_literal_brackets(self):
+        for url, expected in (
+            ("https://DAA.UIT.EDU.VN.:8443/a@b", "daa.uit.edu.vn"),
+            ("http://[::1]:8080/", "[::1]"),
+            ("https://[::1]bad/contact", None),
+            ("https://uit.edu.vn:65536/contact", None),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(source_url_host(url), expected)
+
+    def test_bracketed_literal_is_not_a_uit_dns_host(self):
+        self.assertEqual(classify_source_authority(
+            source_type="forum", source_url="https://[v1.uit.edu.vn]/contact", declared="high",
+        ), "low")
+
+    def test_at_sign_in_path_or_query_is_not_userinfo(self):
+        for url in ("https://uit.edu.vn/contacts/a@b", "https://uit.edu.vn/contact?email=a@b"):
+            with self.subTest(url=url):
+                self.assertEqual(classify_source_authority(
+                    source_type="web", source_url=url, declared="low",
+                ), "high")
+
     def test_forum_rules(self):
         forum = "https://forum.uit.edu.vn/t/hoc-phi/123"
         self.assertEqual(classify_source_authority(source_type="forum", source_url=forum,
@@ -163,9 +274,28 @@ class ClassifySourceAuthorityTests(unittest.TestCase):
         self.assertEqual(classify_source_authority(source_type="forum", source_url=forum,
                                                   author_name="1234567", declared="high"), "community")
         self.assertEqual(classify_source_authority(source_type="forum", source_url=forum,
-                                                  author_name="", declared="medium_high"), "medium_high")
-        self.assertEqual(classify_source_authority(source_type="forum", source_url=forum,
                                                   declared="bogus"), "community")
+
+    def test_forum_rules_ignore_declared_authority(self):
+        sources = (
+            ("facebook", "https://forum.uit.edu.vn/t/123"),
+            ("web", "https://sub.forum.uit.edu.vn/t/123"),
+            (" Forum ", None),
+        )
+        for kind, url in sources:
+            for author, declared, expected in (
+                (None, "high", "community"),
+                ("", "medium_high", "community"),
+                ("   ", "low", "community"),
+                (1234567, "high", "community"),
+                ("Guest", "high", "community"),
+                ("system admin", "high", "community"),
+                ("李明", "high", "medium_high"),
+            ):
+                with self.subTest(kind=kind, url=url, author=author, declared=declared):
+                    self.assertEqual(classify_source_authority(
+                        source_type=kind, source_url=url, author_name=author, declared=declared,
+                    ), expected)
 
     def test_facebook_rules(self):
         for url in ("https://facebook.com/uit.page/posts/1", "https://www.facebook.com/uit",

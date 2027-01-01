@@ -13,7 +13,7 @@ from unicodedata import normalize
 
 YEAR_MIN = 1900
 YEAR_MAX = 2099
-_YEAR_TOKEN = r"(?<![0-9])(?<![0-9]\.)(?:19|20)[0-9]{2}(?![0-9]|\.[0-9])"
+_YEAR_TOKEN = r"(?<!\w)(?<!\d\.)(?:19|20)[0-9]{2}(?!\w|\.\d)"
 YEAR_PATTERN = re.compile(_YEAR_TOKEN)
 _YEAR_UNIT = rf"(?P<start>{_YEAR_TOKEN})(?:\s*[-–—]\s*(?P<end>{_YEAR_TOKEN}))?"
 _YEAR_UNIT_RE = re.compile(_YEAR_UNIT)

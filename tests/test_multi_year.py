@@ -42,7 +42,12 @@ class DetectYearsTests(unittest.TestCase):
             with self.subTest(query=query):
                 self.assertEqual(detect_years(query), ())
         self.assertEqual(detect_years("năm 2024."), (2024,))
-        self.assertEqual(detect_years("١2024"), (2024,))
+        self.assertEqual(detect_years("١2024"), ())
+
+    def test_year_fragments_inside_identifiers_are_not_years(self):
+        plan = plan_retrieval("mã CS2024A và HK_2026")
+        self.assertEqual(plan.years, ())
+        self.assertEqual(plan.statuses, ("active",))
 
     def test_bounds(self):
         self.assertEqual(detect_years(f"{YEAR_MIN} {YEAR_MAX}"), (YEAR_MIN, YEAR_MAX))

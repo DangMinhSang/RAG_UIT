@@ -142,12 +142,15 @@ class BGEReranker:
         if not pairs:
             return []
         if self._model is None:
-            from sentence_transformers import CrossEncoder
+            try:
+                from sentence_transformers import CrossEncoder
 
-            self._model = CrossEncoder(self._model_name, local_files_only=True)
+                self._model = CrossEncoder(self._model_name, local_files_only=True)
+            except Exception as exc:
+                raise IndexNotReadyError(f"Could not load local reranker: {self._model_name}") from exc
         values = self._model.predict(list(pairs), apply_softmax=False, activation_fn=_identity)
         scores = [float(value) for value in values]
         if len(scores) != len(pairs):
-            raise ValueError("reranker must return one score per input pair")
+            raise ValueError("reranker must return one score per candidate")
         # Keep positions aligned; the retriever discards only the invalid scores.
         return scores

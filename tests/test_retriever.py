@@ -1,4 +1,5 @@
 import math
+import runpy
 import sys
 import unittest
 from datetime import date
@@ -72,6 +73,30 @@ def make_plan(query, years=(), *, comparison=False, statuses=None, subqueries=No
     return RetrievalPlan(query, tuple(years), comparison, tuple(statuses), tuple(subqueries))
 
 
+class LegacySchemaFallbackTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        legacy_schema = SimpleNamespace(Chunk=Chunk, IndexNotReadyError=IndexNotReadyError)
+        with patch.dict(sys.modules, {"shared.schema": legacy_schema}):
+            cls.fallback = runpy.run_path(retriever.__file__)
+
+    def test_effective_year_requires_ascii_digits_and_valid_range(self):
+        effective_year = self.fallback["chunk_effective_year"]
+        for value, expected in ((" 2024\t", 2024), (" 002024 ", 2024), (1900, 1900), (2099, 2099),
+                                ("２０２４", None), ("202²", None), (True, None), ("1" * 5000, None),
+                                ("1899", None), (2100, None), (2024.0, None)):
+            with self.subTest(value=value):
+                self.assertEqual(effective_year(chunk("x", metadata={"effective_year": value})), expected)
+        self.assertIsNone(effective_year(chunk("x", published_date="2024-01-01")))
+
+    def test_metadata_status_overrides_empty_or_default_status(self):
+        status = self.fallback["chunk_status"]
+        self.assertEqual(status(chunk("x", metadata={"status": " Archived "})), "archived")
+        self.assertEqual(status(chunk("x", status="", metadata={"status": " Current "})), "active")
+        self.assertEqual(status(chunk("x", status="superseded", metadata={"status": "active"})), "superseded")
+        self.assertEqual(status(chunk("x", status="current", metadata={"status": "archived"})), "active")
+
+
 class RetrieverTests(unittest.TestCase):
     def make_retriever(self, dense, sparse, reranker, **kwargs):
         return retriever.Retriever(dense, sparse, reranker, **kwargs)
@@ -95,11 +120,11 @@ class RetrieverTests(unittest.TestCase):
             self.assertAlmostEqual(hit.rrf_score, expected)
 
     def test_ties_are_deterministic_and_recency_is_time_gated(self):
-        old = chunk("a", published_date="2026-06-03")
-        latest = chunk("z", published_date="2026-11-30")
+        old = chunk("a", published_date="2026-06-03", metadata={"effective_year": 2026})
+        latest = chunk("z", published_date="2026-11-30", metadata={"effective_year": 2026})
         rerank = Reranker()
         search = self.make_retriever(Search([old]), Search([latest]), rerank, today=lambda: date(2026, 11, 30))
-        for query in ("quy định", "mã a2026b"):
+        for query in ("quy định", "mã a2026b", "gpa 2026.5"):
             normal = search.retrieve(query)
             self.assertEqual([hit.chunk.chunk_id for hit in normal], ["a", "z"])
             self.assertEqual([hit.recency_boost for hit in normal], [0, 0])
@@ -148,8 +173,17 @@ class RetrieverTests(unittest.TestCase):
 
     def test_score_count_mismatch_fails_loudly(self):
         search = self.make_retriever(Search([chunk("x")]), Search(), Reranker([]))
-        with self.assertRaisesRegex(ValueError, "score"):
+        with self.assertRaisesRegex(ValueError, "^reranker must return one score per candidate$"):
             search.retrieve("quy chế")
+
+    def test_reranker_runtime_failure_is_index_not_ready(self):
+        error = RuntimeError("model failed")
+        rerank = Mock(spec=retriever.Reranker)
+        rerank.score.side_effect = error
+        search = self.make_retriever(Search([chunk("x")]), Search(), rerank)
+        with self.assertRaises(IndexNotReadyError) as raised:
+            search.retrieve("quy chế")
+        self.assertIs(raised.exception.__cause__, error)
 
     def test_missing_index_is_not_an_empty_result(self):
         with TemporaryDirectory() as tmp:
@@ -219,7 +253,8 @@ class RetrieverTests(unittest.TestCase):
             chunk("r", status="active", metadata={"effective_year": 2025})
         y2024 = make_plan("năm 2024 và 2025", (2024, 2025),
                           subqueries=(YearQuery(2024, "học phí 2024"), YearQuery(2025, "học phí 2025")))
-        dense = QuerySearch({"học phí 2024": [a], "học phí 2025": [r]})
+        undated = chunk("undated", published_date="2024-01-01")
+        dense = QuerySearch({"học phí 2024": [undated, r, a], "học phí 2025": [a, undated, r]})
         rerank = Reranker()
         search = self.make_retriever(dense, QuerySearch(), rerank)
         with patch.object(retriever, "plan_retrieval", return_value=y2024):
@@ -227,6 +262,34 @@ class RetrieverTests(unittest.TestCase):
         self.assertEqual([hit.chunk.chunk_id for hit in result], ["a", "r"])
         self.assertEqual([call[0] for call in dense.calls], ["học phí 2024", "học phí 2025"])
         self.assertEqual(len(rerank.batches), 2)
+
+    def test_single_year_retrieval_returns_five_exact_year_hits(self):
+        candidates = [chunk("missing"), chunk("wrong", metadata={"effective_year": 2025})]
+        candidates.extend(chunk(f"hit{i}", metadata={"effective_year": 2026}) for i in range(6))
+        search = self.make_retriever(Search(candidates), Search(), Reranker())
+        query = "học phí năm 2026"
+        self.assertEqual([hit.chunk.chunk_id for hit in search.retrieve(query)],
+                         ["hit0", "hit1", "hit2", "hit3", "hit4"])
+        self.assertEqual([hit.chunk.chunk_id for hit in search.retrieve_by_year(query)[0].hits],
+                         ["hit0", "hit1", "hit2"])
+
+    def test_multiyear_retrieval_globally_ranks_deduplicated_top_three_per_year(self):
+        data = {
+            2024: [("a", 7), ("duplicate", 6), ("b", 5), ("c", 4)],
+            2025: [("duplicate", 10), ("d", 9), ("e", 8), ("f", 7.5)],
+            2026: [("g", 6), ("h", 2), ("i", 1)],
+        }
+        by_query = {
+            f"học phí {year}": [
+                Chunk(key, f"{year}-{key}", metadata={"effective_year": year}) for key, _ in rows
+            ]
+            for year, rows in data.items()
+        }
+        rerank = TextReranker({f"{year}-{key}": score for year, rows in data.items() for key, score in rows})
+        search = self.make_retriever(QuerySearch(by_query), Search(), rerank)
+        hits = search.retrieve("học phí 2024, 2025 và 2026")
+        self.assertEqual([(hit.chunk.chunk_id, hit.rerank_score) for hit in hits],
+                         [("duplicate", 10), ("d", 9), ("e", 8), ("a", 7), ("g", 6)])
 
     def test_retrieve_by_year_top3_per_year_empty_year_and_order(self):
         hits = {year: [chunk(f"{year}-{i}", metadata={"effective_year": year}) for i in range(5)]

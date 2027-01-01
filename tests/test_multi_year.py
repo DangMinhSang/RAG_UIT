@@ -37,6 +37,13 @@ class DetectYearsTests(unittest.TestCase):
                 self.assertEqual(detect_years(text), ())
         self.assertEqual(detect_years("1 2024"), (2024,))
 
+    def test_decimal_and_version_fragments_are_not_years(self):
+        for query in ("gpa 2024.5", "1.2024", "version 2024.1 vs 2025.2", "202٤"):
+            with self.subTest(query=query):
+                self.assertEqual(detect_years(query), ())
+        self.assertEqual(detect_years("năm 2024."), (2024,))
+        self.assertEqual(detect_years("١2024"), (2024,))
+
     def test_bounds(self):
         self.assertEqual(detect_years(f"{YEAR_MIN} {YEAR_MAX}"), (YEAR_MIN, YEAR_MAX))
         self.assertEqual(detect_years("1899 2100 0999"), ())
@@ -75,6 +82,17 @@ class ComparisonQuestionTests(unittest.TestCase):
     def test_two_years_imply_comparison(self):
         self.assertTrue(is_comparison_question("học phí 2023 2024"))
         self.assertTrue(is_comparison_question("học phí năm 2020 và 2022"))
+
+    def test_dash_range_counts_as_one_year_unit(self):
+        for query in ("học phí năm học 2025-2026", "2024-2025", "2024–2025", "2024—2025"):
+            with self.subTest(query=query):
+                self.assertEqual(len(detect_years(query)), 2)
+                self.assertFalse(is_comparison_question(query))
+        self.assertTrue(is_comparison_question("so sánh 2024–2025"))
+        self.assertTrue(is_comparison_question("2024-2025 và 2026"))
+        self.assertTrue(is_comparison_question("2024-2025 và 2025–2026"))
+        self.assertTrue(is_comparison_question("từ năm 2024–2025 đến nay"))
+        self.assertTrue(is_comparison_question("từ 2024–2025 đến nay"))
 
     def test_non_comparisons(self):
         for phrase in (
@@ -142,6 +160,14 @@ class PlanRetrievalTests(unittest.TestCase):
         self.assertEqual(plan.statuses, ("active", "archived"))
         self.assertEqual([item.year for item in plan.subqueries], [2020, 2024])
 
+    def test_academic_year_plan_keeps_full_range_in_both_subqueries(self):
+        query = "Học kỳ 1 năm học 2025-2026"
+        plan = plan_retrieval(query)
+        self.assertEqual(plan.years, (2025, 2026))
+        self.assertFalse(plan.is_comparison)
+        self.assertEqual(plan.statuses, ("active", "archived"))
+        self.assertEqual(plan.subqueries, (YearQuery(2025, query), YearQuery(2026, query)))
+
     def test_digit_string_query_stays_plain(self):
         plan = plan_retrieval("mã lớp 20245 123456")
         self.assertEqual(plan.years, ())
@@ -206,6 +232,28 @@ class QueryForYearTests(unittest.TestCase):
         result = query_for_year("Từ năm 2020 đến 2024 học phí", 2024)
         self.assertIn("2024", result)
         self.assertNotIn("2020", result)
+
+    def test_target_in_dash_range_keeps_both_years_and_removes_unrelated_year(self):
+        for dash in ("-", "–", "—", " – "):
+            with self.subTest(dash=dash):
+                unit = f"2025{dash}2026"
+                query = f"  học phí  năm học {unit}  "
+                for year in (2025, 2026):
+                    self.assertEqual(query_for_year(query, year), f"học phí năm học {unit}")
+                    self.assertEqual(query_for_year(f"{query} và năm 2024", year), f"học phí năm học {unit}")
+                    self.assertEqual(query_for_year(f"{query} và năm 2024 bao nhiêu?", year),
+                                     f"học phí năm học {unit} bao nhiêu?")
+
+    def test_target_outside_dash_range_removes_whole_range(self):
+        for dash in ("-", "–", "—"):
+            with self.subTest(dash=dash):
+                unit = f"2024{dash}2025"
+                self.assertEqual(query_for_year(unit, 2026), "năm 2026")
+                self.assertEqual(query_for_year(f"học phí năm học {unit} với năm 2026", 2026),
+                                 "học phí năm 2026")
+
+    def test_does_not_remove_year_like_decimal_when_removing_a_year(self):
+        self.assertEqual(query_for_year("gpa 2024.5 năm 2024 và 2026", 2026), "gpa 2024.5 2026")
 
     def test_does_not_remove_digits_inside_longer_numbers(self):
         result = query_for_year("mã 12023 và 2024", 2024)

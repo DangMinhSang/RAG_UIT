@@ -116,6 +116,15 @@ class RetrievalBackendTests(unittest.TestCase):
         factory.assert_called_once_with("BAAI/bge-reranker-v2-m3", local_files_only=True)
         self.assertEqual(model.seen, (pairs, -3.0, False))
 
+    def test_missing_reranker_dependency_or_unloadable_model_is_index_not_ready(self):
+        error = ValueError("invalid local model")
+        broken_model = SimpleNamespace(CrossEncoder=Mock(side_effect=error))
+        for module, cause in ((None, ImportError), (broken_model, ValueError)):
+            with self.subTest(cause=cause), patch.dict(sys.modules, {"sentence_transformers": module}):
+                with self.assertRaises(IndexNotReadyError) as raised:
+                    self.backends.BGEReranker().score([("query", "one")])
+                self.assertIsInstance(raised.exception.__cause__, cause)
+
     def test_reranker_preserves_logit_positions_and_rejects_misaligned_scores(self):
         model = Mock()
         with patch.dict(sys.modules, {"sentence_transformers": SimpleNamespace(CrossEncoder=Mock(return_value=model))}):
@@ -125,5 +134,5 @@ class RetrievalBackendTests(unittest.TestCase):
             for scores in ([], [1.0, 2.0]):
                 with self.subTest(scores=scores):
                     model.predict.return_value = scores
-                    with self.assertRaises(ValueError):
+                    with self.assertRaisesRegex(ValueError, "^reranker must return one score per candidate$"):
                         reranker.score([("query", "one")])

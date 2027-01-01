@@ -13,7 +13,10 @@ from unicodedata import normalize
 
 YEAR_MIN = 1900
 YEAR_MAX = 2099
-YEAR_PATTERN = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_YEAR_TOKEN = r"(?<![0-9])(?<![0-9]\.)(?:19|20)[0-9]{2}(?![0-9]|\.[0-9])"
+YEAR_PATTERN = re.compile(_YEAR_TOKEN)
+_YEAR_UNIT = rf"(?P<start>{_YEAR_TOKEN})(?:\s*[-–—]\s*(?P<end>{_YEAR_TOKEN}))?"
+_YEAR_UNIT_RE = re.compile(_YEAR_UNIT)
 
 # Vietnamese comparison / version-change cues. Phrases are matched as whole
 # words (Unicode-aware lookarounds) after NFC + lowercase normalization.
@@ -53,7 +56,7 @@ _COMPARISON_RE = re.compile(
     rf"(?<!\w)(?:{_keyword_alternation(COMPARISON_KEYWORDS)})(?!\w)"
 )
 _COMPARISON_PATTERNS = (
-    re.compile(r"(?<!\w)từ\s+năm\b.{0,80}?(?<!\w)(?:đến|tới)\b"),
+    re.compile(rf"(?<!\w)từ\s+(?:năm\b|{_YEAR_TOKEN}).{{0,80}}?(?<!\w)(?:đến|tới)\b"),
 )
 
 _STRICT_LEAD_WORDS = r"(?:và|hoặc|hay|với|đến|tới)"
@@ -61,22 +64,28 @@ _SOFT_LEAD_WORDS = r"(?:từ|giữa)"
 _TRAIL_WORDS = r"(?:và|hoặc|hay|với|đến|tới|từ|giữa)"
 
 _LEAD_CONNECTOR_RE = re.compile(
-    rf"^(?:{_STRICT_LEAD_WORDS}\b[\s,;:.\-]*"
-    rf"|{_SOFT_LEAD_WORDS}\b(?!\s*năm\b)[\s,;:.\-]*"
-    rf"|[,;:.\-]\s*)+",
+    rf"^(?:{_STRICT_LEAD_WORDS}\b[\s,;:.–—-]*"
+    rf"|{_SOFT_LEAD_WORDS}\b(?!\s*năm\b)[\s,;:.–—-]*"
+    rf"|[,;:.–—-]\s*)+",
     re.IGNORECASE,
 )
 _TRAIL_CONNECTOR_RE = re.compile(
-    rf"(?:[\s,;:.\-]+{_TRAIL_WORDS}\b|\s*[,;:.\-])+\s*$",
+    rf"(?:[\s,;:.–—-]+{_TRAIL_WORDS}\b|\s*[,;:.–—-])+\s*$",
     re.IGNORECASE,
 )
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?)])")
 _SPACE_AFTER_OPEN_RE = re.compile(r"\(\s+")
 _CONNECTOR_BEFORE_YEAR_RE = re.compile(
-    r"(?<!\w)(?:và|hoặc|hay|với)\s+(?=(?<!\d)(?:19|20)\d{2}(?!\d))",
+    rf"(?<!\w)(?:và|hoặc|hay|với)\s+(?={_YEAR_TOKEN})",
     re.IGNORECASE,
 )
 _CONNECTORS = r"(?:và|hoặc|hay|với|đến|tới|từ)"
+_YEAR_PREFIX_RE = re.compile(
+    rf"(?:(?<!\w){_CONNECTORS}\s+(?:(?<!\w)năm\s+(?:học\s+)?)?"
+    rf"|(?<!\w)năm\s+(?:học\s+)?)$",
+    re.IGNORECASE,
+)
+_YEAR_SUFFIX_RE = re.compile(rf"\s+{_CONNECTORS}(?!\w)", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,9 +120,10 @@ def is_comparison_question(query: str) -> bool:
     """True when the query compares or asks about changes across years."""
     if not isinstance(query, str) or not query:
         return False
-    if len(detect_years(query)) >= 2:
-        return True
     text = _canonical(query)
+    units = {match.group("start", "end") for match in _YEAR_UNIT_RE.finditer(text)}
+    if len(units) >= 2:
+        return True
     if _COMPARISON_RE.search(text):
         return True
     return any(pattern.search(text) for pattern in _COMPARISON_PATTERNS)
@@ -154,7 +164,7 @@ def _tidy(text: str) -> str:
     text = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
     text = _SPACE_AFTER_OPEN_RE.sub("(", text)
     text = _CONNECTOR_BEFORE_YEAR_RE.sub("", text)
-    text = re.sub(r",\s*(?=(?<!\d)(?:19|20)\d{2}(?!\d))", " ", text)
+    text = re.sub(rf",\s*(?={_YEAR_TOKEN})", " ", text)
     for _ in range(4):
         cleaned = _LEAD_CONNECTOR_RE.sub("", text)
         cleaned = _TRAIL_CONNECTOR_RE.sub("", cleaned)
@@ -167,32 +177,27 @@ def _tidy(text: str) -> str:
 
 
 def query_for_year(query: str, year: int) -> str:
-    """Return a sub-query targeting ``year`` without other explicit years."""
-    target = int(year)
+    """Keep year units containing ``year`` and remove unrelated units."""
+    target = str(int(year))
     if not isinstance(query, str) or not query.strip():
         return f"năm {target}"
-    text = normalize("NFC", query).strip()
-    years = detect_years(text)
-    others = [detected for detected in years if detected != target]
-    if not others:
-        text = re.sub(r"\s+", " ", text)
-        if target in years:
-            return text
-        return f"{text} năm {target}"
-    other_alternation = "|".join(str(detected) for detected in others)
-    # Drop each other-year token together with an adjacent connector and the
-    # optional "năm" prefix, so the remaining sentence stays readable.
-    text = re.sub(
-        rf"(?:(?<!\w){_CONNECTORS}\s+)?(?:năm\s+)?"
-        rf"(?<!\d)(?:{other_alternation})(?!\d)"
-        rf"(?:\s+{_CONNECTORS}(?!\w))?",
-        " ",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = _tidy(text)
-    if not text:
-        return f"năm {target}"
-    if target not in detect_years(text):
-        return f"{text} năm {target}"
-    return text
+    text = " ".join(normalize("NFC", query).split())
+    parts: list[str] = []
+    cursor = 0
+    found_target = False
+    for unit in _YEAR_UNIT_RE.finditer(text):
+        if target in unit.group("start", "end"):
+            found_target = True
+            continue
+        # Drop unrelated units with their optional year label and connectors.
+        start, end = unit.span()
+        prefix = _YEAR_PREFIX_RE.search(text, cursor, start)
+        suffix = _YEAR_SUFFIX_RE.match(text, end)
+        parts.append(text[cursor:prefix.start() if prefix else start])
+        cursor = suffix.end() if suffix else end
+    if parts:
+        parts.append(text[cursor:])
+        text = _tidy(" ".join(parts))
+    if found_target:
+        return text
+    return f"{text} năm {target}" if text else f"năm {target}"

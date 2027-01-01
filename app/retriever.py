@@ -1,6 +1,6 @@
 """Hybrid retrieval over local UIT chunks; no network work at import time."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -9,27 +9,40 @@ from pathlib import Path
 import re
 from typing import Protocol
 
-from app.multi_year import RetrievalPlan, plan_retrieval
+from app.multi_year import YEAR_PATTERN, RetrievalPlan, YearQuery, plan_retrieval
 from app.query_normalization import QueryNormalizer
-from shared.schema import Chunk
+from shared.schema import Chunk, IndexNotReadyError
 
 try:
     from shared.schema import chunk_effective_year, chunk_status
 except ImportError:
     def chunk_status(chunk: Chunk) -> str:
-        status = chunk.status
-        if not isinstance(status, str) or not status.strip():
-            status = chunk.metadata.get("status") if chunk.metadata else None
-        status = status.strip().lower() if isinstance(status, str) else ""
+        raw = chunk.status
+        status = raw.strip().lower() if isinstance(raw, str) else ""
+        if status in ("", "active"):
+            metadata = chunk.metadata
+            raw = metadata.get("status") if isinstance(metadata, Mapping) else None
+            status = raw.strip().lower() if isinstance(raw, str) else ""
         return "active" if status in ("", "current") else status
 
     def chunk_effective_year(chunk: Chunk) -> int | None:
-        year = chunk.metadata.get("effective_year") if chunk.metadata else None
-        if isinstance(year, bool):
+        metadata = chunk.metadata
+        if not isinstance(metadata, Mapping):
             return None
-        if isinstance(year, str) and year.strip().isdigit():
-            year = int(year)
-        if not isinstance(year, int):
+        value = metadata.get("effective_year")
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            year = value
+        elif isinstance(value, str):
+            digits = value.strip()
+            if not re.fullmatch(r"[0-9]+", digits):
+                return None
+            digits = digits.lstrip("0")
+            if len(digits) != 4:
+                return None
+            year = int(digits)
+        else:
             return None
         return year if 1900 <= year <= 2099 else None
 
@@ -41,7 +54,7 @@ RRF_K = 60
 RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
 DEFAULT_INDEX_PATH = Path(__file__).resolve().parents[1] / "data" / "chroma"
 DEFAULT_COLLECTION = "uit_chunks"
-_TIME_HINT = re.compile(r"\b(?:mới nhất|hiện tại|năm nay|học kỳ này|(?:19|20)[0-9]{2})\b")
+_TIME_HINT = re.compile(rf"\b(?:mới nhất|hiện tại|năm nay|học kỳ này|{YEAR_PATTERN.pattern})\b")
 _UIT_TIMEZONE = timezone(timedelta(hours=7))
 
 
@@ -66,6 +79,15 @@ class YearRetrieval:
     year: int
     query: str
     hits: tuple[RetrievalHit, ...]
+
+
+def _best_hits(hits: Iterable[RetrievalHit], limit: int) -> list[RetrievalHit]:
+    best: dict[str, RetrievalHit] = {}
+    for hit in hits:
+        key = hit.chunk.chunk_id
+        if key not in best or hit.rerank_score > best[key].rerank_score:
+            best[key] = hit
+    return sorted(best.values(), key=lambda hit: -hit.rerank_score)[:limit]
 
 
 def _recency(published_date: str | None, today: date) -> float:
@@ -146,28 +168,16 @@ class Retriever:
         if not query:
             return []
         plan = plan_retrieval(query)
-        if plan.years:
-            if plan.subqueries:
-                entries = self._retrieve_by_plan(
-                    plan, per_year=PER_YEAR_LIMIT, require_effective_year=False, time_hint_query=query
-                )
-                hits: list[RetrievalHit] = []
-                seen: set[str] = set()
-                for entry in entries:
-                    for hit in entry.hits:
-                        key = hit.chunk.chunk_id
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        hits.append(hit)
-                return hits
-            return self._search(
-                query,
-                _allowed_statuses(plan),
-                allowed_years=frozenset(plan.years),
-                time_hint_query=query,
-            )
-        return self._search(query, _allowed_statuses(plan), time_hint_query=query)
+        if plan.subqueries:
+            per_year = RESULT_LIMIT if len(plan.years) == 1 else PER_YEAR_LIMIT
+            entries = self._retrieve_by_plan(plan, per_year=per_year, time_hint_query=query)
+            return _best_hits((hit for entry in entries for hit in entry.hits), RESULT_LIMIT)
+        return self._search(
+            query,
+            _allowed_statuses(plan),
+            allowed_years=frozenset(plan.years),
+            time_hint_query=query,
+        )
 
     def retrieve_by_year(self, query: str, *, per_year: int = PER_YEAR_LIMIT) -> list[YearRetrieval]:
         if per_year <= 0:
@@ -176,20 +186,17 @@ class Retriever:
         if not query:
             return []
         plan = plan_retrieval(query)
-        return self._retrieve_by_plan(
-            plan, per_year=per_year, require_effective_year=True, time_hint_query=query
-        )
+        return self._retrieve_by_plan(plan, per_year=per_year, time_hint_query=query)
 
     def _retrieve_by_plan(
         self,
         plan: RetrievalPlan,
         *,
         per_year: int,
-        require_effective_year: bool,
         time_hint_query: str,
     ) -> list[YearRetrieval]:
         allowed = _allowed_statuses(plan)
-        grouped: dict[int, list] = {}
+        grouped: dict[int, list[YearQuery]] = {}
         for subquery in plan.subqueries:
             grouped.setdefault(subquery.year, []).append(subquery)
         years = list(dict.fromkeys(plan.years))
@@ -203,23 +210,18 @@ class Retriever:
             if not subqueries:
                 results.append(YearRetrieval(year, plan.query, ()))
                 continue
-            merged: dict[str, RetrievalHit] = {}
-            query_text = plan.query
-            for subquery in subqueries:
-                normalized = self._normalize(subquery.query)
-                query_text = normalized if len(subqueries) == 1 else plan.query
-                for hit in self._search(
-                    normalized,
-                    allowed,
-                    year=year,
-                    require_effective_year=require_effective_year,
-                    result_limit=per_year,
-                    time_hint_query=time_hint_query,
-                ):
-                    key = hit.chunk.chunk_id
-                    if key not in merged or hit.rerank_score > merged[key].rerank_score:
-                        merged[key] = hit
-            hits = sorted(merged.values(), key=lambda hit: -hit.rerank_score)[:per_year]
+            queries = [self._normalize(subquery.query) for subquery in subqueries]
+            query_text = queries[0] if len(queries) == 1 else plan.query
+            hits = _best_hits(
+                (
+                    hit
+                    for query in queries
+                    for hit in self._search(
+                        query, allowed, year=year, result_limit=per_year, time_hint_query=time_hint_query
+                    )
+                ),
+                per_year,
+            )
             results.append(YearRetrieval(year, query_text, tuple(hits)))
         return results
 
@@ -229,8 +231,7 @@ class Retriever:
         allowed_statuses: Sequence[str],
         *,
         year: int | None = None,
-        require_effective_year: bool = False,
-        allowed_years: frozenset[int] | None = None,
+        allowed_years: frozenset[int] = frozenset(),
         result_limit: int = RESULT_LIMIT,
         time_hint_query: str | None = None,
     ) -> list[RetrievalHit]:
@@ -267,11 +268,7 @@ class Retriever:
             if status == "superseded" or status not in allowed:
                 continue
             if year is not None:
-                effective_year = chunk_effective_year(chunk)
-                if require_effective_year:
-                    if effective_year != year:
-                        continue
-                elif effective_year is not None and effective_year != year:
+                if chunk_effective_year(chunk) != year:
                     continue
             elif allowed_years and (effective_year := chunk_effective_year(chunk)) is not None:
                 if effective_year not in allowed_years:
@@ -290,7 +287,13 @@ class Retriever:
         if not candidates:
             return []
 
-        logits = self._reranker.score([(query, eligible[key].text) for key in candidates])
+        pairs = [(query, eligible[key].text) for key in candidates]
+        try:
+            logits = self._reranker.score(pairs)
+        except (IndexNotReadyError, ValueError):
+            raise
+        except Exception as exc:
+            raise IndexNotReadyError("Reranker failed to score candidates") from exc
         if len(logits) != len(candidates):
             raise ValueError("reranker must return one score per candidate")
         hits = [
